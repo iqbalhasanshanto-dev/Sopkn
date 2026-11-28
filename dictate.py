@@ -21,6 +21,7 @@ Architecture & V1 Flow:
 
 from __future__ import annotations
 
+from datetime import datetime
 import fcntl
 import json
 import os
@@ -159,6 +160,89 @@ def clean_with_ollama(text: str) -> str:
         print(f"[{config.APP_NAME}] Ollama cleanup bypassed ({exc}). Using Whisper output.", flush=True)
 
     return text
+
+
+HISTORY_FILE_PATH = Path(__file__).parent / "history.json"
+_history_lock = threading.RLock()
+
+
+def _write_history_file(entries: list[dict[str, Any]]) -> None:
+    """Persist history entries to history.json with restricted user-only permissions."""
+    try:
+        with open(HISTORY_FILE_PATH, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+        os.chmod(HISTORY_FILE_PATH, 0o600)
+    except Exception as exc:
+        print(f"[{config.APP_NAME}] Warning writing history.json: {exc}", flush=True)
+
+
+def prune_expired_history(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove entries older than HISTORY_TTL_HOURS and cap to HISTORY_MAX_ITEMS."""
+    now = time.time()
+    ttl_seconds = config.HISTORY_TTL_HOURS * 3600
+    valid_entries: list[dict[str, Any]] = []
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text")
+        timestamp = entry.get("timestamp")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if not isinstance(timestamp, (int, float)):
+            continue
+        if now - timestamp > ttl_seconds:
+            continue
+        valid_entries.append({"text": text, "timestamp": float(timestamp)})
+
+    return valid_entries[: config.HISTORY_MAX_ITEMS]
+
+
+def load_history() -> list[dict[str, Any]]:
+    """Load history.json, prune expired entries, and rewrite disk if anything expired."""
+    with _history_lock:
+        if not HISTORY_FILE_PATH.exists():
+            return []
+
+        try:
+            with open(HISTORY_FILE_PATH, "r", encoding="utf-8") as f:
+                raw_entries = json.load(f)
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning reading history.json: {exc}", flush=True)
+            return []
+
+        if not isinstance(raw_entries, list):
+            _write_history_file([])
+            return []
+
+        pruned = prune_expired_history(raw_entries)
+        if len(pruned) != len(raw_entries):
+            # Permanently delete expired/excess entries from disk
+            _write_history_file(pruned)
+
+        return pruned
+
+
+def add_to_history(text: str) -> None:
+    """Prepend a new dictation entry, prune expired entries, and save history.json."""
+    cleaned_text = text.strip() if isinstance(text, str) else ""
+    if not cleaned_text:
+        return
+
+    with _history_lock:
+        entries = load_history()
+        entries.insert(0, {"text": cleaned_text, "timestamp": time.time()})
+        pruned = prune_expired_history(entries)
+        _write_history_file(pruned)
+
+
+def clear_history() -> None:
+    """Permanently delete local dictation history from disk."""
+    with _history_lock:
+        try:
+            HISTORY_FILE_PATH.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning clearing history.json: {exc}", flush=True)
 
 
 # 5 speech-range frequency bands spanning ~120 Hz to 3800 Hz
@@ -419,9 +503,9 @@ def set_clipboard(text: str) -> None:
     )
 
 
-def paste_text(text: str) -> bool:
-    """Copy text to clipboard, simulate Cmd+V via osascript, and restore prior clipboard."""
-    previous_clipboard = get_clipboard()
+def paste_text(text: str, restore_clipboard: bool = True) -> bool:
+    """Copy text to clipboard, simulate Cmd+V via osascript, and optionally restore prior clipboard."""
+    previous_clipboard = get_clipboard() if restore_clipboard else None
     try:
         set_clipboard(text)
         subprocess.run(
@@ -434,7 +518,8 @@ def paste_text(text: str) -> bool:
             capture_output=True,
             text=True,
         )
-        time.sleep(config.CLIPBOARD_RESTORE_DELAY)
+        if restore_clipboard:
+            time.sleep(config.CLIPBOARD_RESTORE_DELAY)
         return True
     except Exception as exc:
         print(
@@ -445,7 +530,7 @@ def paste_text(text: str) -> bool:
         )
         return False
     finally:
-        if previous_clipboard is not None:
+        if restore_clipboard and previous_clipboard is not None:
             try:
                 set_clipboard(previous_clipboard)
             except Exception:
@@ -547,6 +632,9 @@ class DictationApp:
         self._pill_toggle_action = self._pill_menu.addAction("Start / Stop Dictation")
         self._pill_toggle_action.triggered.connect(self.handle_hotkey_toggle)
 
+        self._history_menu = self._pill_menu.addMenu("Recent Dictations (8h)")
+        self._history_menu.aboutToShow.connect(self._populate_history_menu)
+
         self._pill_ollama_action = self._pill_menu.addAction("Ollama Cleanup")
         self._pill_ollama_action.setCheckable(True)
         self._pill_ollama_action.setChecked(self.use_ollama_cleanup)
@@ -627,6 +715,39 @@ class DictationApp:
         )
         if pill_rect.contains(pos):
             self._pill_menu.exec(self.overlay.mapToGlobal(pos))
+
+    def _populate_history_menu(self) -> None:
+        """Reload and prune 8-hour dictation history live when opening the submenu."""
+        self._history_menu.clear()
+        entries = load_history()
+
+        if not entries:
+            empty_action = self._history_menu.addAction("No dictations in the last 8 hours")
+            empty_action.setEnabled(False)
+            return
+
+        for entry in entries:
+            full_text = entry["text"]
+            local_time = datetime.fromtimestamp(entry["timestamp"]).strftime("%-I:%M %p")
+            single_line = " ".join(full_text.splitlines()).strip()
+            preview = single_line if len(single_line) <= 48 else f"{single_line[:45].rstrip()}..."
+            # Escape '&' so Qt does not treat it as a keyboard mnemonic underline
+            safe_preview = preview.replace("&", "&&")
+            label = f'{local_time} — "{safe_preview}"'
+
+            action = self._history_menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, text=full_text: self._paste_history_entry(text)
+            )
+
+        self._history_menu.addSeparator()
+        clear_action = self._history_menu.addAction("Clear History")
+        clear_action.triggered.connect(lambda _checked=False: clear_history())
+
+    def _paste_history_entry(self, full_text: str) -> None:
+        """Restore target app focus, copy full history entry to clipboard, and paste at cursor."""
+        self._restore_last_active_app()
+        paste_text(full_text, restore_clipboard=False)
 
     def _update_tray_status(self, status: str) -> None:
         """Update live status in the pill context menu."""
@@ -802,6 +923,9 @@ class DictationApp:
                 text = apply_corrections(text)
                 if self.use_ollama_cleanup:
                     text = clean_with_ollama(text)
+
+                if text and text.strip():
+                    add_to_history(text)
 
                 if getattr(config, "TRAILING_SPACE", True) and text and not text[-1].isspace():
                     text += " "

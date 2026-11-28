@@ -33,5 +33,6 @@ pyrightconfig.json
 *.mp3
 scratch/
 
-# User-specific dictionary corrections
+# User-specific dictionary corrections & ephemeral dictation history
 corrections.json
+history.json

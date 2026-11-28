@@ -69,3 +69,7 @@ USE_OLLAMA_CLEANUP = False
 OLLAMA_MODEL = "llama3.2:3b"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_TIMEOUT = 1.5
+
+# Ephemeral local dictation history (auto-expires and permanently deletes old entries)
+HISTORY_TTL_HOURS = 8
+HISTORY_MAX_ITEMS = 25
