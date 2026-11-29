@@ -603,6 +603,7 @@ class DictationApp:
         self.overlay.stop_clicked.connect(self._on_pill_stop_clicked)
         self.overlay.history_clicked.connect(self.open_clipboard_window)
         self.overlay.menu_requested.connect(self._on_pill_menu_requested)
+        self.overlay.menu_dismissed.connect(self._on_pill_menu_dismissed)
 
         # Audio recorder (no Qt callbacks inside audio thread)
         self.recorder = AudioRecorder()
@@ -644,10 +645,12 @@ class DictationApp:
         self._popover.ollama_toggled.connect(self._set_ollama_cleanup)
         self._popover.restart_requested.connect(lambda: self.restart_and_reexec(QApplication.instance()))
         self._popover.quit_requested.connect(lambda: self.stop_and_exit(QApplication.instance()))
+        self._popover.dismissed.connect(self._sync_idle_or_menu_pill_state)
 
         self._clipboard_window = ClipboardWindow(copy_callback=set_clipboard)
         self._clipboard_window.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
         self._clipboard_window.ollama_toggled.connect(self._set_ollama_cleanup)
+        self._clipboard_window.dismissed.connect(self._sync_idle_or_menu_pill_state)
         self._apply_ui_status("Ready")
 
     def _record_last_active_app(self) -> None:
@@ -703,16 +706,52 @@ class DictationApp:
         status = "enabled" if enabled else "disabled"
         print(f"[{config.APP_NAME}] Ollama Cleanup {status}.", flush=True)
 
+    def _resting_pill_state(self) -> PillState:
+        """Return MENU if popover or clipboard window is open, otherwise IDLE."""
+        if self._popover.is_effectively_visible() or self._clipboard_window.is_effectively_visible():
+            return PillState.MENU
+        return PillState.IDLE
+
+    def _sync_idle_or_menu_pill_state(self) -> None:
+        """Return pill smoothly to IDLE once popover and clipboard are both closed."""
+        if self.recorder.is_recording or self.is_processing:
+            return
+        target = self._resting_pill_state()
+        self._current_state = target
+        self.overlay.set_state(target)
+
     def _on_pill_menu_requested(self, _pos: object = None) -> None:
-        """Toggle the custom Popover Menu anchored cleanly above the Dictation Pill."""
+        """Toggle Popover Menu above the pill and expand the pill to MENU state."""
+        if self._popover.is_effectively_visible():
+            self._popover.hide_animated()
+            return
+
+        if not self.recorder.is_recording and not self.is_processing:
+            self._current_state = PillState.MENU
+            self.overlay.set_state(PillState.MENU)
         self._apply_ui_status(self._current_status)
         self._popover.toggle_above_point(self.overlay.pill_top_center_global())
 
+    def _on_pill_menu_dismissed(self) -> None:
+        """Hide popover/clipboard when clicking left/empty area of MENU pill and return to IDLE."""
+        self._popover.hide_animated()
+        self._clipboard_window.hide_animated()
+        if not self.recorder.is_recording and not self.is_processing:
+            self._current_state = PillState.IDLE
+            self.overlay.set_state(PillState.IDLE)
+
     def open_clipboard_window(self) -> None:
-        """Load latest 8-hour dictation history and show the Clipboard Window."""
+        """Toggle Clipboard Window anchored cleanly above the Dictation Pill."""
+        if self._clipboard_window.is_effectively_visible():
+            self._clipboard_window.hide_animated()
+            return
+
         self._refresh_clipboard_window()
         self._apply_ui_status(self._current_status)
-        self._clipboard_window.show_centered()
+        if not self.recorder.is_recording and not self.is_processing:
+            self._current_state = PillState.MENU
+            self.overlay.set_state(PillState.MENU)
+        self._clipboard_window.toggle_above_point(self.overlay.pill_top_center_global())
 
     def _refresh_clipboard_window(self) -> None:
         """Reload and prune history.json into the Clipboard Window cards."""
@@ -820,12 +859,13 @@ class DictationApp:
             # Stop audio stream in background worker thread (never blocks Qt event loop)
             audio = self.recorder.stop()
             if audio is None:
+                resting_state = self._resting_pill_state()
                 with self._lock:
                     self.is_processing = False
-                    self._current_state = PillState.IDLE
+                    self._current_state = resting_state
                 self._update_tray_status("Ready")
                 try:
-                    self.ui_bridge.state_changed.emit(PillState.IDLE)
+                    self.ui_bridge.state_changed.emit(resting_state)
                 except RuntimeError:
                     pass
                 print(f"[{config.APP_NAME}] Ignored short recording.", flush=True)
@@ -852,8 +892,9 @@ class DictationApp:
         self._level_timer.stop()
         self.overlay.set_audio_bands([0.0] * 10)
         self.overlay.set_audio_level(0.0)
-        self._current_state = PillState.IDLE
-        self.overlay.set_state(PillState.IDLE)
+        resting_state = self._resting_pill_state()
+        self._current_state = resting_state
+        self.overlay.set_state(resting_state)
         self._update_tray_status("Ready")
         print(f"[{config.APP_NAME}] Dictation canceled.", flush=True)
         print(f"[{config.APP_NAME}] Ready.", flush=True)
@@ -922,12 +963,13 @@ class DictationApp:
                 self._restore_last_active_app()
                 paste_text(text)
         finally:
+            resting_state = self._resting_pill_state()
             with self._lock:
                 self.is_processing = False
-                self._current_state = PillState.IDLE
+                self._current_state = resting_state
             self._update_tray_status("Ready")
             try:
-                self.ui_bridge.state_changed.emit(PillState.IDLE)
+                self.ui_bridge.state_changed.emit(resting_state)
             except RuntimeError:
                 pass
             print(f"[{config.APP_NAME}] Ready.", flush=True)

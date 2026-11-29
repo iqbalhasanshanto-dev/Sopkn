@@ -4,8 +4,8 @@ Spokn - Custom Popover Menu & Clipboard History Window (PySide6)
 Provides:
 - PillPopoverMenu: Non-activating light-mode card anchored above the Dictation Pill
   for quick access to Clipboard, Start/Stop Dictation, Ollama toggle, Restart, and Quit.
-- ClipboardWindow: 520 x 620 px light-mode window displaying the 8-hour ephemeral
-  dictation history with duration/word counts and one-click Copy buttons.
+- ClipboardWindow: 520 x 620 px non-activating light-mode window anchored above the
+  Dictation Pill displaying the 8-hour ephemeral dictation history with one-click Copy.
 """
 
 from __future__ import annotations
@@ -17,9 +17,13 @@ import time
 from typing import Any, Callable
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
     QEvent,
+    QParallelAnimationGroup,
     QPoint,
     QPointF,
+    QPropertyAnimation,
     QRectF,
     QSize,
     Qt,
@@ -62,14 +66,16 @@ def _default_copy_to_clipboard(text: str) -> None:
 
 
 def _configure_nonactivating_panel(widget: QWidget) -> None:
-    """Configure an NSWindow as a floating, non-activating panel on macOS."""
+    """Configure an NSWindow to float on the currently active Space without stealing focus."""
+    if QApplication.platformName() != "cocoa":
+        return
     try:
         import AppKit
         import objc  # type: ignore[import-not-found]
 
         ns_floating = getattr(AppKit, "NSFloatingWindowLevel", 3)
         non_activating = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
-        can_join_all_spaces = getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
+        move_to_active_space = getattr(AppKit, "NSWindowCollectionBehaviorMoveToActiveSpace", 1 << 1)
         full_screen_aux = getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
 
         objc_object = getattr(objc, "objc_object", None)
@@ -79,7 +85,7 @@ def _configure_nonactivating_panel(widget: QWidget) -> None:
             ns_window.setHidesOnDeactivate_(False)
             ns_window.setLevel_(ns_floating)
             ns_window.setStyleMask_(ns_window.styleMask() | non_activating)
-            ns_window.setCollectionBehavior_(can_join_all_spaces | full_screen_aux)
+            ns_window.setCollectionBehavior_(move_to_active_space | full_screen_aux)
     except Exception:
         pass
 
@@ -90,7 +96,6 @@ def _paint_card_surface(painter: QPainter, card_rect: QRectF, radius: float = 16
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
 
-    # Soft multi-pass elevation shadow
     steps = 8
     dy = 4.0
     for i in range(steps, 0, -1):
@@ -103,7 +108,6 @@ def _paint_card_surface(painter: QPainter, card_rect: QRectF, radius: float = 16
         shadow_rect = card_rect.adjusted(-spread, -spread + dy, spread, spread + dy)
         painter.drawRoundedRect(shadow_rect, radius + spread, radius + spread)
 
-    # White surface
     painter.setBrush(QBrush(QColor("#FFFFFF")))
     painter.setPen(QPen(QColor(0, 0, 0, 20), 1.0))
     painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
@@ -194,6 +198,154 @@ def _format_duration_words(duration_sec: float, text: str) -> str:
 
 
 # -----------------------------------------------------------------------------
+# Shared Non-Activating Animated Floating Card Base
+# -----------------------------------------------------------------------------
+
+class _FloatingCardBase(QWidget):
+    """Base class for non-activating, Space-safe floating cards anchored above the pill."""
+
+    dismissed = Signal()
+
+    SHADOW_PADDING = 14
+    GAP_ABOVE_PILL = 10
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._is_hiding = False
+        self._dismiss_emitted = False
+        self._last_hidden_at: float = 0.0
+
+        self._show_group = QParallelAnimationGroup(self)
+        self._show_opacity_anim = QPropertyAnimation(self, b"windowOpacity")
+        self._show_opacity_anim.setDuration(180)
+        self._show_opacity_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._show_pos_anim = QPropertyAnimation(self, b"pos")
+        self._show_pos_anim.setDuration(180)
+        self._show_pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._show_group.addAnimation(self._show_opacity_anim)
+        self._show_group.addAnimation(self._show_pos_anim)
+
+        self._hide_anim = QPropertyAnimation(self, b"windowOpacity")
+        self._hide_anim.setDuration(120)
+        self._hide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hide_anim.finished.connect(self._finish_hide)
+
+    def is_effectively_visible(self) -> bool:
+        """Return True if the card is visible and not currently fading out."""
+        return self.isVisible() and not self._is_hiding
+
+    def _stop_animations(self) -> None:
+        if self._show_group.state() == QAbstractAnimation.State.Running:
+            self._show_group.stop()
+        if self._hide_anim.state() == QAbstractAnimation.State.Running:
+            self._hide_anim.stop()
+
+    def _emit_dismissed_once(self) -> None:
+        if not self._dismiss_emitted:
+            self._dismiss_emitted = True
+            self.dismissed.emit()
+
+    def _compute_anchored_origin(self, anchor_global: QPoint) -> QPoint:
+        """Compute clamped top-left position so the visible card sits above anchor_global."""
+        self.adjustSize()
+        win_w = self.width()
+        win_h = self.height()
+
+        x = int(anchor_global.x() - win_w / 2)
+        y = anchor_global.y() - (win_h - self.SHADOW_PADDING) - self.GAP_ABOVE_PILL
+
+        screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - win_w - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - win_h - 8))
+
+        return QPoint(x, y)
+
+    def toggle_above_point(self, anchor_global: QPoint) -> None:
+        """Toggle visibility anchored cleanly above anchor_global."""
+        if self.is_effectively_visible():
+            self.hide_animated()
+            return
+        if time.monotonic() - self._last_hidden_at < 0.18:
+            return
+        self.show_above_point(anchor_global)
+
+    def show_above_point(self, anchor_global: QPoint) -> None:
+        """Pop in smoothly (180 ms OutCubic opacity + 10 px slide) above anchor_global."""
+        self._stop_animations()
+        self._is_hiding = False
+        self._dismiss_emitted = False
+
+        target = self._compute_anchored_origin(anchor_global)
+        start = QPoint(target.x(), target.y() + 10)
+
+        self.setWindowOpacity(0.0)
+        self.move(start)
+        self.show()
+        self.raise_()
+        _configure_nonactivating_panel(self)
+
+        self._show_opacity_anim.setStartValue(0.0)
+        self._show_opacity_anim.setEndValue(1.0)
+        self._show_pos_anim.setStartValue(start)
+        self._show_pos_anim.setEndValue(target)
+        self._show_group.start()
+
+    def hide_animated(self) -> None:
+        """Fade out smoothly over 120 ms without stealing focus or switching Spaces."""
+        if not self.isVisible() or self._is_hiding:
+            return
+
+        self._is_hiding = True
+        self._last_hidden_at = time.monotonic()
+        self._stop_animations()
+        self._emit_dismissed_once()
+
+        self._hide_anim.setStartValue(self.windowOpacity())
+        self._hide_anim.setEndValue(0.0)
+        self._hide_anim.start()
+
+    def _finish_hide(self) -> None:
+        if not self._is_hiding:
+            return
+        self._is_hiding = False
+        super().hide()
+        self.setWindowOpacity(1.0)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        _configure_nonactivating_panel(self)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._last_hidden_at = time.monotonic()
+        self._is_hiding = False
+        self._emit_dismissed_once()
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        card_rect = QRectF(
+            self.SHADOW_PADDING,
+            self.SHADOW_PADDING,
+            self.width() - self.SHADOW_PADDING * 2,
+            self.height() - self.SHADOW_PADDING * 2,
+        )
+        _paint_card_surface(painter, card_rect, radius=16.0)
+
+
+# -----------------------------------------------------------------------------
 # Popover Action Row
 # -----------------------------------------------------------------------------
 
@@ -234,13 +386,12 @@ class _PopoverRow(QPushButton):
         layout.setContentsMargins(2, 1, 2, 1)
         layout.setSpacing(10)
 
-        self._icon_label: QLabel | None = None
         if icon is not None:
-            self._icon_label = QLabel(self)
-            self._icon_label.setPixmap(icon.pixmap(QSize(16, 16)))
-            self._icon_label.setFixedSize(16, 16)
-            self._icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            layout.addWidget(self._icon_label)
+            icon_lbl = QLabel(self)
+            icon_lbl.setPixmap(icon.pixmap(QSize(16, 16)))
+            icon_lbl.setFixedSize(16, 16)
+            icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            layout.addWidget(icon_lbl)
 
         self._title_label = QLabel(text, self)
         self._title_label.setStyleSheet(
@@ -249,14 +400,13 @@ class _PopoverRow(QPushButton):
         self._title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self._title_label, 1)
 
-        self._hint_label: QLabel | None = None
         if hint:
-            self._hint_label = QLabel(hint, self)
-            self._hint_label.setStyleSheet(
+            hint_lbl = QLabel(hint, self)
+            hint_lbl.setStyleSheet(
                 "color: #6B7280; font-size: 12px; font-weight: 500; background: transparent;"
             )
-            self._hint_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            layout.addWidget(self._hint_label)
+            hint_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            layout.addWidget(hint_lbl)
 
         self.setFixedHeight(34)
 
@@ -269,7 +419,7 @@ class _PopoverRow(QPushButton):
 # PillPopoverMenu
 # -----------------------------------------------------------------------------
 
-class PillPopoverMenu(QWidget):
+class PillPopoverMenu(_FloatingCardBase):
     """Non-activating floating popover card anchored above the Dictation Pill."""
 
     open_clipboard_requested = Signal()
@@ -279,25 +429,15 @@ class PillPopoverMenu(QWidget):
     quit_requested = Signal()
 
     SHADOW_PADDING = 14
+    GAP_ABOVE_PILL = 10
     CARD_WIDTH = 272
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedWidth(self.CARD_WIDTH + self.SHADOW_PADDING * 2)
 
         self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
         self._global_click_monitor: object | None = None
-        self._last_hidden_at: float = 0.0
 
         self._build_ui()
 
@@ -349,9 +489,8 @@ class PillPopoverMenu(QWidget):
         card_layout.addWidget(_make_divider())
 
         # 3. Info & Ollama Cleanup Toggle Block
-        ollama_text = self._format_ollama_label(self._ollama_enabled)
         self._ollama_row = _PopoverRow(
-            ollama_text,
+            self._format_ollama_label(self._ollama_enabled),
             icon=None,
             text_color="#374151",
             parent=card,
@@ -394,47 +533,17 @@ class PillPopoverMenu(QWidget):
         self._dictation_row.set_title("Stop dictation" if is_recording else "Start dictation")
         self._ollama_row.set_title(self._format_ollama_label(ollama_enabled))
 
-    def toggle_above_point(self, anchor_global: QPoint) -> None:
-        """Toggle visibility anchored cleanly above the given global coordinate."""
-        if self.isVisible():
-            self.hide()
-            return
-        # Guard against closing via outside-click monitor and immediately reopening on the same click
-        if time.monotonic() - self._last_hidden_at < 0.18:
-            return
-        self.show_above_point(anchor_global)
-
-    def show_above_point(self, anchor_global: QPoint) -> None:
-        """Position the popover centered above anchor_global and show without stealing focus."""
-        self.adjustSize()
-        win_w = self.width()
-        win_h = self.height()
-
-        # Position card bottom edge ~10 px above the pill top edge
-        x = int(anchor_global.x() - win_w / 2)
-        y = anchor_global.y() - win_h + self.SHADOW_PADDING - 10
-
-        screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            x = max(avail.left() + 8, min(x, avail.right() - win_w - 8))
-            y = max(avail.top() + 8, min(y, avail.bottom() - win_h - 8))
-
-        self.move(x, y)
-        self.show()
-        self.raise_()
-
     # -------------------------------------------------------------------------
     # Event & Click Handlers
     # -------------------------------------------------------------------------
 
     def _on_open_clipboard(self) -> None:
-        self.hide()
         self.open_clipboard_requested.emit()
+        self.hide_animated()
 
     def _on_toggle_dictation(self) -> None:
-        self.hide()
         self.toggle_dictation_requested.emit()
+        self.hide_animated()
 
     def _on_ollama_clicked(self) -> None:
         self._ollama_enabled = not self._ollama_enabled
@@ -451,17 +560,15 @@ class PillPopoverMenu(QWidget):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
-        _configure_nonactivating_panel(self)
         self._install_global_click_monitor()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
-        self._last_hidden_at = time.monotonic()
         self._remove_global_click_monitor()
         super().hideEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
-        if event.type() == QEvent.Type.WindowDeactivate and self.isVisible():
-            self.hide()
+        if event.type() == QEvent.Type.WindowDeactivate and self.is_effectively_visible():
+            self.hide_animated()
         super().changeEvent(event)
 
     def _install_global_click_monitor(self) -> None:
@@ -476,8 +583,8 @@ class PillPopoverMenu(QWidget):
             mask = left_mask | right_mask
 
             def _on_global_mouse(_ns_event: object) -> None:
-                if self.isVisible() and not self.geometry().contains(QCursor.pos()):
-                    QTimer.singleShot(0, self.hide)
+                if self.is_effectively_visible() and not self.geometry().contains(QCursor.pos()):
+                    QTimer.singleShot(0, self.hide_animated)
 
             ns_event_cls = getattr(AppKit, "NSEvent", None)
             if ns_event_cls is None:
@@ -502,16 +609,6 @@ class PillPopoverMenu(QWidget):
         except Exception:
             pass
         self._global_click_monitor = None
-
-    def paintEvent(self, event) -> None:  # type: ignore[override]
-        painter = QPainter(self)
-        card_rect = QRectF(
-            self.SHADOW_PADDING,
-            self.SHADOW_PADDING,
-            self.width() - self.SHADOW_PADDING * 2,
-            self.height() - self.SHADOW_PADDING * 2,
-        )
-        _paint_card_surface(painter, card_rect, radius=16.0)
 
 
 # -----------------------------------------------------------------------------
@@ -635,13 +732,14 @@ class _DictationCard(QFrame):
 # ClipboardWindow
 # -----------------------------------------------------------------------------
 
-class ClipboardWindow(QWidget):
-    """Light-mode 520 x 620 px Clipboard History window for Spokn."""
+class ClipboardWindow(_FloatingCardBase):
+    """Non-activating 520 x 620 px Clipboard History window anchored above the pill."""
 
     toggle_dictation_requested = Signal()
     ollama_toggled = Signal(bool)
 
     SHADOW_PADDING = 16
+    GAP_ABOVE_PILL = 12
     WINDOW_WIDTH = 520
     WINDOW_HEIGHT = 620
 
@@ -655,12 +753,6 @@ class ClipboardWindow(QWidget):
         self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
         self._drag_offset: QPoint | None = None
 
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(
             self.WINDOW_WIDTH + self.SHADOW_PADDING * 2,
             self.WINDOW_HEIGHT + self.SHADOW_PADDING * 2,
@@ -766,7 +858,7 @@ class ClipboardWindow(QWidget):
             }
             """
         )
-        close_btn.clicked.connect(self.hide)
+        close_btn.clicked.connect(self.hide_animated)
         top_layout.addWidget(close_btn)
 
         root.addWidget(self._top_bar)
@@ -971,22 +1063,8 @@ class ClipboardWindow(QWidget):
 
         self._cards_layout.addStretch(1)
 
-    def show_centered(self) -> None:
-        """Center window on primary screen if unpositioned, then show and raise."""
-        if self.pos().isNull():
-            screen = QApplication.primaryScreen()
-            if screen is not None:
-                avail = screen.availableGeometry()
-                self.move(
-                    int(avail.x() + (avail.width() - self.width()) / 2),
-                    int(avail.y() + (avail.height() - self.height()) / 2),
-                )
-        self.show()
-        self.raise_()
-        self.activateWindow()
-
     # -------------------------------------------------------------------------
-    # Draggable Top Bar & Card Surface Painting
+    # Draggable Top Bar & Escape Key Handling
     # -------------------------------------------------------------------------
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -1011,16 +1089,6 @@ class ClipboardWindow(QWidget):
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
-            self.hide()
+            self.hide_animated()
             return
         super().keyPressEvent(event)
-
-    def paintEvent(self, event) -> None:  # type: ignore[override]
-        painter = QPainter(self)
-        card_rect = QRectF(
-            self.SHADOW_PADDING,
-            self.SHADOW_PADDING,
-            self.width() - self.SHADOW_PADDING * 2,
-            self.height() - self.SHADOW_PADDING * 2,
-        )
-        _paint_card_surface(painter, card_rect, radius=16.0)

@@ -3,9 +3,13 @@ Spokn - Dictation Pill Overlay (PySide6)
 
 Non-activating, always-on-top, translucent macOS desktop capsule overlay:
 - Anchored bottom-center of the primary display with a fixed 12 px bottom inset.
-- Morphs smoothly between Idle (36 x 6 px resting bar or always-expanded capsule),
-  Listening / Speaking (168 x 38 px capsule with S mark, 60 FPS waveform, coral dot,
-  History icon, and More menu button), Collapsing, and Processing (pulsing dots).
+- Classic Figma recording states:
+  - IDLE: 36 x 6 px resting bar (or expanded quick-menu capsule if PILL_ALWAYS_EXPANDED)
+  - LISTENING / SPEAKING: 134 x 40 px capsule with Cancel (×), bold 10-bar 60 FPS
+    waveform (up to 22 px), and coral-red Stop (■) button
+  - COLLAPSING / PROCESSING: smooth collapse into flat 10-bar wave + 3 pulsing dots
+  - MENU: 168 x 38 px quick-menu capsule (S | 7-bar wave + coral dot | ↺ | •••)
+    shown on right-click or while Popover / Clipboard is open
 - Uses NSWindowStyleMaskNonactivatingPanel so clicks never steal cursor focus.
 """
 
@@ -52,6 +56,7 @@ class PillState(str, Enum):
     SPEAKING = "speaking"
     COLLAPSING = "collapsing"
     PROCESSING = "processing"
+    MENU = "menu"
 
 
 def _load_white_logo_mark(logo_path: Path) -> QImage | None:
@@ -105,13 +110,14 @@ class DictationPillOverlay(QWidget):
     stop_clicked = Signal()
     history_clicked = Signal()
     menu_requested = Signal(object)  # Global QPoint
+    menu_dismissed = Signal()
 
     # Geometry constants
     PADDING = 28.0
     BOTTOM_INSET = 12.0
-    EXPANDED_SIZE = (168.0, 38.0)
+    MENU_SIZE = (168.0, 38.0)
 
-    # Expanded capsule layout offsets (relative to pill_rect.left())
+    # MENU capsule layout offsets (relative to pill_rect.left())
     DIVIDER_OFFSET_X = 95.0
     HISTORY_CENTER_X = 114.0
     MENU_SPLIT_X = 131.0
@@ -120,24 +126,27 @@ class DictationPillOverlay(QWidget):
     # State dimensions (width, height)
     STATE_SIZES = {
         PillState.IDLE: (36.0, 6.0),
-        PillState.LISTENING: EXPANDED_SIZE,
-        PillState.SPEAKING: EXPANDED_SIZE,
-        PillState.COLLAPSING: (112.0, 30.0),
-        PillState.PROCESSING: (96.0, 28.0),
+        PillState.LISTENING: (134.0, 40.0),
+        PillState.SPEAKING: (134.0, 40.0),
+        PillState.COLLAPSING: (104.0, 30.0),
+        PillState.PROCESSING: (92.0, 28.0),
+        PillState.MENU: MENU_SIZE,
     }
 
     # Colors
     COLOR_PILL_BG = QColor("#0A0A0A")
     COLOR_WHITE = QColor("#FFFFFF")
-    COLOR_CORAL_DOT = QColor("#F0605D")
+    COLOR_STOP_RED = QColor("#F0605D")
+    COLOR_CANCEL_BG = QColor(255, 255, 255, 46)
     COLOR_DIVIDER = QColor(255, 255, 255, 41)       # rgba(255, 255, 255, 0.16)
     COLOR_ICON_MUTED = QColor(255, 255, 255, 215)
     COLOR_HOVER_BG = QColor(255, 255, 255, 24)
     COLOR_DOT_INACTIVE = QColor(255, 255, 255, 76)
 
-    # 7-bar center-outward waveform (2 px wide, 3 px gap = 32 px span)
-    NUM_BARS = 7
-    WAVEFORM_FLAT = [2.0] * NUM_BARS
+    # 10-bar recording waveform (2 px wide, 3 px gap = 47 px span, max height 22 px)
+    NUM_RECORDING_BARS = 10
+    RECORDING_WAVE_FLAT = [2.0] * NUM_RECORDING_BARS
+    MENU_WAVE_FLAT = [2.0] * 7
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -161,12 +170,12 @@ class DictationPillOverlay(QWidget):
         self._current_w = idle_w
         self._current_h = idle_h
 
-        # Live vocal level (0.0 to 1.0) and animated bar heights
+        # Live vocal level (0.0 to 1.0) and animated 10-bar heights
         self._audio_level: float = 0.0
         self._smoothed_level: float = 0.0
         self._wave_phase: float = 0.0
-        self._audio_bands: list[float] = [0.0] * 10
-        self._bar_heights: list[float] = list(self.WAVEFORM_FLAT)
+        self._audio_bands: list[float] = [0.0] * self.NUM_RECORDING_BARS
+        self._bar_heights: list[float] = list(self.RECORDING_WAVE_FLAT)
 
         # Spring morph animation (220 ms OutBack)
         self._morph_anim = QVariantAnimation(self)
@@ -205,22 +214,34 @@ class DictationPillOverlay(QWidget):
         return self._state
 
     def _is_always_expanded(self) -> bool:
-        """Return True if config keeps the pill expanded during IDLE."""
+        """Return True if config keeps the pill in MENU layout during IDLE."""
         return bool(getattr(config, "PILL_ALWAYS_EXPANDED", False))
+
+    def _is_menu_layout(self) -> bool:
+        """Return True when the pill should render the quick-menu capsule layout."""
+        return self._state == PillState.MENU or (
+            self._state == PillState.IDLE and self._is_always_expanded()
+        )
 
     def _target_size_for_state(self, state: PillState) -> tuple[float, float]:
         """Resolve target capsule dimensions for the given PillState."""
         if state == PillState.IDLE and self._is_always_expanded():
-            return self.EXPANDED_SIZE
+            return self.MENU_SIZE
         return self.STATE_SIZES[state]
 
     def pill_top_center_global(self) -> QPoint:
-        """Return the global screen coordinate at the top-center edge of the pill."""
-        top_center = QPoint(
-            int(round(self.PADDING + self._current_w / 2.0)),
-            int(round(self.PADDING)),
-        )
-        return self.mapToGlobal(top_center)
+        """Return the global screen coordinate at the top-center edge of the target pill."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return self.mapToGlobal(
+                QPoint(round(self.PADDING + self._current_w / 2.0), round(self.PADDING))
+            )
+
+        geo = screen.geometry()
+        _, target_h = self._target_size_for_state(self._state)
+        center_x = round(geo.x() + geo.width() / 2.0)
+        top_y = round(geo.y() + geo.height() - self.BOTTOM_INSET - target_h)
+        return QPoint(center_x, top_y)
 
     def set_state(self, state: PillState) -> None:
         """Transition the pill to a new visual state with a 220 ms spring animation."""
@@ -228,6 +249,7 @@ class DictationPillOverlay(QWidget):
             return
 
         self._state = state
+        self._hover_zone = None
         target_w, target_h = self._target_size_for_state(state)
 
         if state in (PillState.LISTENING, PillState.SPEAKING):
@@ -238,8 +260,8 @@ class DictationPillOverlay(QWidget):
             self._audio_level = 0.0
             self._smoothed_level = 0.0
             self._wave_phase = 0.0
-            self._audio_bands = [0.0] * 10
-            self._bar_heights = list(self.WAVEFORM_FLAT)
+            self._audio_bands = [0.0] * self.NUM_RECORDING_BARS
+            self._bar_heights = list(self.RECORDING_WAVE_FLAT)
 
         if state == PillState.PROCESSING:
             if not self._processing_timer.isActive():
@@ -267,7 +289,7 @@ class DictationPillOverlay(QWidget):
         """Set live vocal audio level (0.0 to 1.0) to modulate 60 FPS waveform."""
         clamped = max(0.0, min(1.0, float(level)))
         self._audio_level = clamped
-        self._audio_bands = [clamped] * 10
+        self._audio_bands = [clamped] * self.NUM_RECORDING_BARS
 
     # -------------------------------------------------------------------------
     # Geometry & Animation Callbacks
@@ -283,7 +305,7 @@ class DictationPillOverlay(QWidget):
         self.update()
 
     def _on_waveform_tick(self) -> None:
-        """Advance the live vocal waveform at 60 FPS (16 ms) with smooth envelope."""
+        """Advance the 10-bar live vocal waveform at 60 FPS (16 ms) up to 22 px."""
         target_level = self._audio_level
         if target_level > self._smoothed_level:
             self._smoothed_level += (target_level - self._smoothed_level) * 0.24
@@ -295,19 +317,19 @@ class DictationPillOverlay(QWidget):
         else:
             self._wave_phase = 0.0
 
-        # Symmetrical center-outward bell curve weights for 7 bars (center bar 3 peaks)
-        bell = [0.30, 0.54, 0.80, 1.0, 0.80, 0.54, 0.30]
+        # Symmetrical center-outward bell curve weights for 10 bars (bars 4 & 5 peak)
+        bell = [0.25, 0.45, 0.68, 0.88, 1.0, 1.0, 0.88, 0.68, 0.45, 0.25]
 
-        for i in range(self.NUM_BARS):
-            sine_mod = 1.0 + 0.18 * math.sin(self._wave_phase - abs(i - 3.0) * 0.65)
-            target_h = 2.0 + 16.0 * self._smoothed_level * bell[i] * sine_mod
+        for i in range(self.NUM_RECORDING_BARS):
+            sine_mod = 1.0 + 0.18 * math.sin(self._wave_phase - abs(i - 4.5) * 0.55)
+            target_h = 2.0 + 20.0 * self._smoothed_level * bell[i] * sine_mod
 
             current_h = self._bar_heights[i]
             current_h += (target_h - current_h) * 0.28
             if current_h < 2.05:
                 current_h = 2.0
 
-            self._bar_heights[i] = max(2.0, min(18.0, current_h))
+            self._bar_heights[i] = max(2.0, min(22.0, current_h))
 
         self.update()
 
@@ -340,6 +362,8 @@ class DictationPillOverlay(QWidget):
 
     def _configure_macos_window(self) -> None:
         """Configure native macOS NSWindow so the pill stays visible and non-activating."""
+        if QApplication.platformName() != "cocoa":
+            return
         try:
             import AppKit
             import objc  # type: ignore[import-not-found]
@@ -354,7 +378,7 @@ class DictationPillOverlay(QWidget):
             non_activating_panel = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
 
             objc_object = getattr(objc, "objc_object", None)
-            ns_view = objc_object(c_void_p=int(self.winId())) if objc_object is not None else None
+            ns_view = objc_object(c_void_p=self.winId()) if objc_object is not None else None
             ns_window = ns_view.window() if ns_view is not None else None
             if ns_window is not None:
                 ns_window.setHidesOnDeactivate_(False)
@@ -378,12 +402,11 @@ class DictationPillOverlay(QWidget):
 
         pill_rect = QRectF(self.PADDING, self.PADDING, self._current_w, self._current_h)
         corner_radius = self._current_h / 2.0
-        show_expanded = self._state in (PillState.LISTENING, PillState.SPEAKING) or (
-            self._state == PillState.IDLE and self._is_always_expanded()
-        )
+        is_menu_layout = self._is_menu_layout()
+        is_minimal_idle = self._state == PillState.IDLE and not is_menu_layout
 
-        # 1. Drop shadow & subtle white rim glow in expanded/active states
-        if self._state != PillState.IDLE or show_expanded:
+        # 1. Drop shadow & subtle white rim glow in active/menu states; none in minimal IDLE
+        if not is_minimal_idle:
             self._paint_shadow(painter, pill_rect, corner_radius)
             self._paint_rim_glow(painter, pill_rect, corner_radius)
 
@@ -393,15 +416,23 @@ class DictationPillOverlay(QWidget):
         painter.drawRoundedRect(pill_rect, corner_radius, corner_radius)
 
         # 3. Crisp 1.2 px inside white border
-        border_alpha = int(255 * 0.45) if self._state == PillState.IDLE and not show_expanded else int(255 * 0.58)
+        border_alpha = int(255 * 0.45) if is_minimal_idle else int(255 * 0.62)
         painter.setPen(QPen(QColor(255, 255, 255, border_alpha), 1.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         inset_rect = pill_rect.adjusted(0.6, 0.6, -0.6, -0.6)
-        painter.drawRoundedRect(inset_rect, max(0.0, corner_radius - 0.6), max(0.0, corner_radius - 0.6))
+        painter.drawRoundedRect(
+            inset_rect,
+            max(0.0, corner_radius - 0.6),
+            max(0.0, corner_radius - 0.6),
+        )
 
-        # 4. Interior controls
-        if show_expanded:
-            self._paint_expanded_contents(painter, pill_rect)
+        # 4. State-specific interior controls
+        if is_minimal_idle:
+            return
+        if is_menu_layout:
+            self._paint_menu_contents(painter, pill_rect)
+        elif self._state in (PillState.LISTENING, PillState.SPEAKING):
+            self._paint_recording_contents(painter, pill_rect)
         elif self._state == PillState.COLLAPSING:
             self._paint_collapsing_contents(painter, pill_rect)
         elif self._state == PillState.PROCESSING:
@@ -434,66 +465,46 @@ class DictationPillOverlay(QWidget):
             painter.drawRoundedRect(shadow_rect, radius + spread, radius + spread)
         painter.restore()
 
-    def _paint_expanded_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
-        """Render S logo mark, waveform, coral status dot, divider, History, and More buttons."""
-        if pill_rect.width() < 120.0:
+    def _paint_recording_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
+        """Render Cancel (×), 10-bar live waveform, and Stop (■) in 134 x 40 px capsule."""
+        if pill_rect.width() < 90.0:
             return
 
         cy = pill_rect.center().y()
-        left = pill_rect.left()
 
-        # Left: S logo mark (16 x 16 px)
-        logo_rect = QRectF(left + 15.0, cy - 8.0, 16.0, 16.0)
-        self._paint_logo_mark(painter, logo_rect)
+        # Left: 24 x 24 px dark grey Cancel button
+        cancel_center = QPointF(pill_rect.left() + 8.0 + 12.0, cy)
+        self._paint_cancel_button(painter, cancel_center, size=24.0, opacity=1.0)
 
-        # Center-left: 7-bar waveform (32 px span)
-        is_recording = self._state in (PillState.LISTENING, PillState.SPEAKING)
-        wave_left = left + 41.0
-        self._paint_waveform(painter, wave_left, cy, is_active=is_recording)
+        # Center: 10-bar 60 FPS live waveform (47 px total width)
+        wave_left = pill_rect.center().x() - 47.0 / 2.0
+        self._paint_waveform(painter, wave_left, cy, heights=self._bar_heights)
 
-        # Coral status dot (#F0605D)
-        dot_color = QColor(self.COLOR_CORAL_DOT)
-        if not is_recording:
-            dot_color.setAlpha(160)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(dot_color))
-        painter.drawEllipse(QPointF(left + 83.0, cy), 3.0, 3.0)
-
-        # Subtle 1 px vertical divider
-        div_x = left + self.DIVIDER_OFFSET_X
-        painter.setPen(QPen(self.COLOR_DIVIDER, 1.0))
-        painter.drawLine(QPointF(div_x, cy - 9.0), QPointF(div_x, cy + 9.0))
-
-        # Right-center: History icon button
-        hist_center = QPointF(left + self.HISTORY_CENTER_X, cy)
-        if self._hover_zone == "history":
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(self.COLOR_HOVER_BG))
-            painter.drawEllipse(hist_center, 12.0, 12.0)
-        self._paint_history_icon(painter, hist_center)
-
-        # Far-right: More (•••) icon button
-        more_center = QPointF(left + self.MORE_CENTER_X, cy)
-        if self._hover_zone == "more":
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(self.COLOR_HOVER_BG))
-            painter.drawEllipse(more_center, 12.0, 12.0)
-        self._paint_more_icon(painter, more_center)
+        # Right: 24 x 24 px coral-red Stop button
+        stop_center = QPointF(pill_rect.right() - 8.0 - 12.0, cy)
+        self._paint_stop_button(painter, stop_center, size=24.0, opacity=1.0)
 
     def _paint_collapsing_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
-        """Render centered flat waveform during the 220 ms collapse transition."""
+        """Render 4 px shrunk edge dots and flat 10-bar waveform in 104 x 30 px capsule."""
         cy = pill_rect.center().y()
-        wave_left = pill_rect.center().x() - 16.0
-        self._paint_waveform(painter, wave_left, cy, is_active=False)
+
+        cancel_center = QPointF(pill_rect.left() + 10.0 + 2.0, cy)
+        self._paint_cancel_button(painter, cancel_center, size=4.0, opacity=0.25)
+
+        wave_left = pill_rect.center().x() - 47.0 / 2.0
+        self._paint_waveform(painter, wave_left, cy, heights=self.RECORDING_WAVE_FLAT)
+
+        stop_center = QPointF(pill_rect.right() - 10.0 - 2.0, cy)
+        self._paint_stop_button(painter, stop_center, size=4.0, opacity=0.25)
 
     def _paint_processing_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
-        """Render flat waveform and 3 sequential pulsing dots centered in the capsule."""
+        """Render flat 10-bar waveform and 3 sequential pulsing dots centered in 92 x 28 px."""
         cy = pill_rect.center().y()
-        # 32 px waveform + 8 px gap + 18 px dots = 58 px total
-        start_x = pill_rect.center().x() - 29.0
-        self._paint_waveform(painter, start_x, cy, is_active=False)
+        # 47 px waveform + 7 px gap + 18 px dots = 72 px total
+        start_x = pill_rect.center().x() - 36.0
+        self._paint_waveform(painter, start_x, cy, heights=self.RECORDING_WAVE_FLAT)
 
-        dots_start_x = start_x + 32.0 + 8.0
+        dots_start_x = start_x + 47.0 + 7.0
         for i in range(3):
             dot_center = QPointF(dots_start_x + 2.0 + i * 7.0, cy)
             is_active = i == self._processing_phase
@@ -501,6 +512,81 @@ class DictationPillOverlay(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(color))
             painter.drawEllipse(dot_center, 2.0, 2.0)
+
+    def _paint_menu_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
+        """Render S | 7-bar wave + coral dot | ↺ | ••• quick-menu capsule (168 x 38 px)."""
+        if pill_rect.width() < 120.0:
+            return
+
+        cy = pill_rect.center().y()
+        left = pill_rect.left()
+
+        # S logo mark
+        self._paint_logo_mark(painter, QRectF(left + 15.0, cy - 8.0, 16.0, 16.0))
+
+        # 7-bar flat wave
+        self._paint_waveform(painter, left + 41.0, cy, heights=self.MENU_WAVE_FLAT)
+
+        # Coral status dot (#F0605D)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self.COLOR_STOP_RED))
+        painter.drawEllipse(QPointF(left + 83.0, cy), 3.0, 3.0)
+
+        # Subtle 1 px vertical divider
+        div_x = left + self.DIVIDER_OFFSET_X
+        painter.setPen(QPen(self.COLOR_DIVIDER, 1.0))
+        painter.drawLine(QPointF(div_x, cy - 9.0), QPointF(div_x, cy + 9.0))
+
+        # History icon button
+        hist_center = QPointF(left + self.HISTORY_CENTER_X, cy)
+        if self._hover_zone == "history":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(self.COLOR_HOVER_BG))
+            painter.drawEllipse(hist_center, 12.0, 12.0)
+        self._paint_history_icon(painter, hist_center)
+
+        # More (•••) icon button
+        more_center = QPointF(left + self.MORE_CENTER_X, cy)
+        if self._hover_zone == "more":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(self.COLOR_HOVER_BG))
+            painter.drawEllipse(more_center, 12.0, 12.0)
+        self._paint_more_icon(painter, more_center)
+
+    def _paint_cancel_button(self, painter: QPainter, center: QPointF, size: float, opacity: float) -> None:
+        """Paint dark grey Cancel circle button or shrunk dot."""
+        painter.save()
+        radius = size / 2.0
+        face_color = QColor(self.COLOR_CANCEL_BG)
+        face_color.setAlpha(int(face_color.alpha() * opacity))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(face_color))
+        painter.drawEllipse(center, radius, radius)
+
+        if size >= 16.0:
+            painter.setPen(QPen(self.COLOR_WHITE, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            r = 3.5
+            painter.drawLine(QPointF(center.x() - r, center.y() - r), QPointF(center.x() + r, center.y() + r))
+            painter.drawLine(QPointF(center.x() - r, center.y() + r), QPointF(center.x() + r, center.y() - r))
+        painter.restore()
+
+    def _paint_stop_button(self, painter: QPainter, center: QPointF, size: float, opacity: float) -> None:
+        """Paint coral-red Stop circle button with centered white rounded square."""
+        painter.save()
+        radius = size / 2.0
+        face_color = QColor(self.COLOR_STOP_RED)
+        face_color.setAlpha(int(255 * opacity))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(face_color))
+        painter.drawEllipse(center, radius, radius)
+
+        if size >= 16.0:
+            sq = 7.5
+            sq_rect = QRectF(center.x() - sq / 2.0, center.y() - sq / 2.0, sq, sq)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(self.COLOR_WHITE))
+            painter.drawRoundedRect(sq_rect, 1.5, 1.5)
+        painter.restore()
 
     def _paint_logo_mark(self, painter: QPainter, rect: QRectF) -> None:
         """Draw the white Spokn S mark from logo.png or fallback vector glyph."""
@@ -510,8 +596,7 @@ class DictationPillOverlay(QWidget):
 
         painter.save()
         painter.setPen(self.COLOR_WHITE)
-        font = QFont("SF Pro Display", 13, QFont.Weight.Bold)
-        painter.setFont(font)
+        painter.setFont(QFont("SF Pro Display", 13, QFont.Weight.Bold))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "S")
         painter.restore()
 
@@ -523,11 +608,8 @@ class DictationPillOverlay(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
         r = 6.0
-        arc_rect = QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0)
-        # 290-degree arc starting from upper-left (145 deg) sweeping clockwise (-290 deg)
-        painter.drawArc(arc_rect, 145 * 16, -290 * 16)
+        painter.drawArc(QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0), 145 * 16, -290 * 16)
 
-        # Tiny counter-clockwise arrowhead at top-left of arc
         arrow = QPainterPath()
         tip = QPointF(center.x() - 4.7, center.y() - 3.3)
         arrow.moveTo(tip.x() + 0.2, tip.y() - 3.1)
@@ -535,7 +617,6 @@ class DictationPillOverlay(QWidget):
         arrow.lineTo(tip.x() + 3.1, tip.y() + 0.1)
         painter.drawPath(arrow)
 
-        # Clock hands inside
         painter.drawLine(QPointF(center.x(), center.y() - 3.0), center)
         painter.drawLine(center, QPointF(center.x() + 2.3, center.y() + 1.5))
         painter.restore()
@@ -549,16 +630,14 @@ class DictationPillOverlay(QWidget):
             painter.drawEllipse(QPointF(center.x() + offset_x, center.y()), 1.3, 1.3)
         painter.restore()
 
-    def _paint_waveform(self, painter: QPainter, start_x: float, cy: float, is_active: bool) -> None:
-        """Paint 7 vertical white bars (2 px width, 3 px gap, 1 px radius)."""
+    def _paint_waveform(self, painter: QPainter, start_x: float, cy: float, heights: list[float]) -> None:
+        """Paint vertical white waveform bars (2 px width, 3 px gap, 1 px radius)."""
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(self.COLOR_WHITE))
 
         bar_width = 2.0
         bar_gap = 3.0
-        heights = self._bar_heights if is_active else self.WAVEFORM_FLAT
-
         for i, h in enumerate(heights):
             x = start_x + i * (bar_width + bar_gap)
             y = cy - h / 2.0
@@ -570,18 +649,8 @@ class DictationPillOverlay(QWidget):
     # Mouse Interaction & Hit-Testing
     # -------------------------------------------------------------------------
 
-    def _hit_zone_for_pos(self, pos: QPointF) -> str | None:
-        """Classify cursor position inside the expanded capsule into left/history/more."""
-        pill_rect = QRectF(self.PADDING, self.PADDING, self._current_w, self._current_h)
-        if not pill_rect.contains(pos):
-            return None
-
-        show_expanded = self._state in (PillState.LISTENING, PillState.SPEAKING) or (
-            self._state == PillState.IDLE and self._is_always_expanded()
-        )
-        if not show_expanded:
-            return "pill"
-
+    def _menu_hit_zone(self, pos: QPointF, pill_rect: QRectF) -> str:
+        """Classify cursor position inside the MENU capsule into left/history/more."""
         rel_x = pos.x() - pill_rect.left()
         if rel_x < self.DIVIDER_OFFSET_X:
             return "left"
@@ -590,9 +659,13 @@ class DictationPillOverlay(QWidget):
         return "more"
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        """Update subtle hover highlight for History and More buttons."""
-        zone = self._hit_zone_for_pos(event.position())
-        hover = zone if zone in ("history", "more") else None
+        """Update subtle hover highlight for History and More buttons in MENU layout."""
+        pill_rect = QRectF(self.PADDING, self.PADDING, self._current_w, self._current_h)
+        hover: str | None = None
+        if self._is_menu_layout() and pill_rect.contains(event.position()):
+            zone = self._menu_hit_zone(event.position(), pill_rect)
+            if zone in ("history", "more"):
+                hover = zone
         if hover != self._hover_zone:
             self._hover_zone = hover
             self.update()
@@ -617,22 +690,37 @@ class DictationPillOverlay(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
 
-        zone = self._hit_zone_for_pos(pos)
-        if self._state == PillState.IDLE:
+        if self._state == PillState.MENU:
+            zone = self._menu_hit_zone(pos, pill_rect)
             if zone == "history":
                 self.history_clicked.emit()
             elif zone == "more":
                 self.menu_requested.emit(event.globalPosition().toPoint())
             else:
+                self.menu_dismissed.emit()
+            return
+
+        if self._state == PillState.IDLE:
+            if self._is_always_expanded():
+                zone = self._menu_hit_zone(pos, pill_rect)
+                if zone == "history":
+                    self.history_clicked.emit()
+                elif zone == "more":
+                    self.menu_requested.emit(event.globalPosition().toPoint())
+                else:
+                    self.idle_clicked.emit()
+            else:
                 self.idle_clicked.emit()
             return
 
         if self._state in (PillState.LISTENING, PillState.SPEAKING):
-            if zone == "history":
-                self.history_clicked.emit()
-            elif zone == "more":
-                self.menu_requested.emit(event.globalPosition().toPoint())
-            elif zone == "left":
+            cy = pill_rect.center().y()
+            cancel_center = QPointF(pill_rect.left() + 20.0, cy)
+            stop_center = QPointF(pill_rect.right() - 20.0, cy)
+
+            if (pos - cancel_center).manhattanLength() <= 18.0:
+                self.cancel_clicked.emit()
+            elif (pos - stop_center).manhattanLength() <= 18.0:
                 self.stop_clicked.emit()
 
 
@@ -641,7 +729,7 @@ class DictationPillOverlay(QWidget):
 # -----------------------------------------------------------------------------
 
 def main() -> None:
-    """Launch standalone preview cycling through all visual states."""
+    """Launch standalone preview cycling through visual states."""
     app = QApplication.instance() or QApplication(sys.argv)
 
     overlay = DictationPillOverlay()
@@ -650,11 +738,12 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: app.quit())
 
     sequence = [
-        (PillState.IDLE, 2000, "1/5: IDLE"),
-        (PillState.LISTENING, 2000, "2/5: LISTENING (168 x 38 px)"),
-        (PillState.SPEAKING, 2500, "3/5: SPEAKING (168 x 38 px, active waveform)"),
-        (PillState.COLLAPSING, 220, "4/5: COLLAPSING -> auto PROCESSING"),
-        (PillState.PROCESSING, 2200, "5/5: PROCESSING (pulsing dots)"),
+        (PillState.IDLE, 1800, "1/6: IDLE (36 x 6 px)"),
+        (PillState.LISTENING, 1800, "2/6: LISTENING (134 x 40 px)"),
+        (PillState.SPEAKING, 2200, "3/6: SPEAKING (134 x 40 px, 10-bar waveform)"),
+        (PillState.COLLAPSING, 220, "4/6: COLLAPSING -> auto PROCESSING"),
+        (PillState.PROCESSING, 1800, "5/6: PROCESSING (pulsing dots)"),
+        (PillState.MENU, 2200, "6/6: MENU (168 x 38 px quick-menu capsule)"),
     ]
     seq_idx = 0
 
@@ -667,9 +756,11 @@ def main() -> None:
         QTimer.singleShot(duration, step)
 
     overlay.idle_clicked.connect(lambda: print("[Spokn Preview] Clicked IDLE pill"))
-    overlay.stop_clicked.connect(lambda: print("[Spokn Preview] Clicked STOP section"))
+    overlay.cancel_clicked.connect(lambda: print("[Spokn Preview] Clicked CANCEL button"))
+    overlay.stop_clicked.connect(lambda: print("[Spokn Preview] Clicked STOP button"))
     overlay.history_clicked.connect(lambda: print("[Spokn Preview] Clicked HISTORY icon"))
     overlay.menu_requested.connect(lambda pt: print(f"[Spokn Preview] Menu requested at {pt}"))
+    overlay.menu_dismissed.connect(lambda: print("[Spokn Preview] Menu dismissed"))
 
     QTimer.singleShot(500, step)
 
