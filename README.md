@@ -4,7 +4,7 @@
   <p><em>Offline, zero-cost macOS dictation built for Apple Silicon</em></p>
 
   <p>
-    <a href="https://github.com/iqbalhasanshanto/Spokn"><img src="https://img.shields.io/badge/version-1.1.0-blue.svg" alt="Version 1.1.0" /></a>
+    <a href="https://github.com/iqbalhasanshanto/Spokn"><img src="https://img.shields.io/badge/version-1.2.1-blue.svg" alt="Version 1.2.1" /></a>
     <a href="https://apple.com"><img src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey.svg" alt="macOS Apple Silicon" /></a>
     <a href="https://python.org"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+" /></a>
     <a href="https://github.com/ml-explore/mlx"><img src="https://img.shields.io/badge/engine-MLX%20Whisper-orange.svg" alt="MLX Whisper" /></a>

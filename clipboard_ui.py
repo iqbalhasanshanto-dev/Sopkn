@@ -65,27 +65,48 @@ def _default_copy_to_clipboard(text: str) -> None:
     subprocess.run(["pbcopy"], input=text, text=True, check=True)
 
 
-def _configure_nonactivating_panel(widget: QWidget) -> None:
-    """Configure an NSWindow to float on the currently active Space without stealing focus."""
+def _get_ns_window(widget: QWidget) -> Any | None:
+    """Resolve the underlying Cocoa NSWindow for a Qt widget when running on macOS."""
     if QApplication.platformName() != "cocoa":
-        return
+        return None
     try:
-        import AppKit
         import objc  # type: ignore[import-not-found]
-
-        ns_floating = getattr(AppKit, "NSFloatingWindowLevel", 3)
-        non_activating = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
-        move_to_active_space = getattr(AppKit, "NSWindowCollectionBehaviorMoveToActiveSpace", 1 << 1)
-        full_screen_aux = getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
 
         objc_object = getattr(objc, "objc_object", None)
         ns_view = objc_object(c_void_p=widget.winId()) if objc_object is not None else None
-        ns_window = ns_view.window() if ns_view is not None else None
-        if ns_window is not None:
-            ns_window.setHidesOnDeactivate_(False)
-            ns_window.setLevel_(ns_floating)
-            ns_window.setStyleMask_(ns_window.styleMask() | non_activating)
-            ns_window.setCollectionBehavior_(move_to_active_space | full_screen_aux)
+        return ns_view.window() if ns_view is not None else None
+    except Exception:
+        return None
+
+
+def _configure_nonactivating_panel(widget: QWidget) -> None:
+    """Configure an NSWindow to join all Spaces and float without stealing focus."""
+    ns_window = _get_ns_window(widget)
+    if ns_window is None:
+        return
+    try:
+        import AppKit
+
+        ns_floating = getattr(AppKit, "NSFloatingWindowLevel", 3)
+        non_activating = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
+        can_join_all_spaces = getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
+        full_screen_aux = getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
+
+        ns_window.setHidesOnDeactivate_(False)
+        ns_window.setLevel_(ns_floating)
+        ns_window.setStyleMask_(ns_window.styleMask() | non_activating)
+        ns_window.setCollectionBehavior_(can_join_all_spaces | full_screen_aux)
+    except Exception:
+        pass
+
+
+def _order_panel_front(widget: QWidget) -> None:
+    """Bring a non-activating panel to the front on the active Space without Space-jumping."""
+    ns_window = _get_ns_window(widget)
+    if ns_window is None:
+        return
+    try:
+        ns_window.orderFrontRegardless()
     except Exception:
         pass
 
@@ -294,14 +315,25 @@ class _FloatingCardBase(QWidget):
         self.setWindowOpacity(0.0)
         self.move(start)
         self.show()
-        self.raise_()
         _configure_nonactivating_panel(self)
+        _order_panel_front(self)
 
         self._show_opacity_anim.setStartValue(0.0)
         self._show_opacity_anim.setEndValue(1.0)
         self._show_pos_anim.setStartValue(start)
         self._show_pos_anim.setEndValue(target)
         self._show_group.start()
+
+    def hide_immediately_for_handoff(self) -> None:
+        """Hide immediately without emitting dismissed when handing off to another card."""
+        if not self.isVisible():
+            return
+        self._stop_animations()
+        self._is_hiding = False
+        self._dismiss_emitted = True
+        self._last_hidden_at = time.monotonic()
+        super().hide()
+        self.setWindowOpacity(1.0)
 
     def hide_animated(self) -> None:
         """Fade out smoothly over 120 ms without stealing focus or switching Spaces."""
@@ -538,8 +570,8 @@ class PillPopoverMenu(_FloatingCardBase):
     # -------------------------------------------------------------------------
 
     def _on_open_clipboard(self) -> None:
+        self.hide_immediately_for_handoff()
         self.open_clipboard_requested.emit()
-        self.hide_animated()
 
     def _on_toggle_dictation(self) -> None:
         self.toggle_dictation_requested.emit()

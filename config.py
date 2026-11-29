@@ -6,7 +6,7 @@ hotkey bindings, visual overlay, and clipboard injection are defined here.
 
 # Application identity
 APP_NAME = "Spokn"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # Model repository on Hugging Face / MLX
 # Default: High-accuracy multilingual model optimized for Apple Silicon unified memory.

@@ -726,6 +726,9 @@ class DictationApp:
             self._popover.hide_animated()
             return
 
+        if self._clipboard_window.is_effectively_visible():
+            self._clipboard_window.hide_immediately_for_handoff()
+
         if not self.recorder.is_recording and not self.is_processing:
             self._current_state = PillState.MENU
             self.overlay.set_state(PillState.MENU)
@@ -745,6 +748,9 @@ class DictationApp:
         if self._clipboard_window.is_effectively_visible():
             self._clipboard_window.hide_animated()
             return
+
+        if self._popover.is_effectively_visible():
+            self._popover.hide_immediately_for_handoff()
 
         self._refresh_clipboard_window()
         self._apply_ui_status(self._current_status)

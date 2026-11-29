@@ -8,7 +8,7 @@ Non-activating, always-on-top, translucent macOS desktop capsule overlay:
   - LISTENING / SPEAKING: 134 x 40 px capsule with Cancel (×), bold 10-bar 60 FPS
     waveform (up to 22 px), and coral-red Stop (■) button
   - COLLAPSING / PROCESSING: smooth collapse into flat 10-bar wave + 3 pulsing dots
-  - MENU: 168 x 38 px quick-menu capsule (S | 7-bar wave + coral dot | ↺ | •••)
+  - MENU: 152 x 38 px quick-menu capsule (S | 7-bar wave + coral dot | ↺)
     shown on right-click or while Popover / Clipboard is open
 - Uses NSWindowStyleMaskNonactivatingPanel so clicks never steal cursor focus.
 """
@@ -115,13 +115,11 @@ class DictationPillOverlay(QWidget):
     # Geometry constants
     PADDING = 28.0
     BOTTOM_INSET = 12.0
-    MENU_SIZE = (168.0, 38.0)
+    MENU_SIZE = (152.0, 38.0)
 
     # MENU capsule layout offsets (relative to pill_rect.left())
-    DIVIDER_OFFSET_X = 95.0
-    HISTORY_CENTER_X = 114.0
-    MENU_SPLIT_X = 131.0
-    MORE_CENTER_X = 146.0
+    DIVIDER_OFFSET_X = 107.0
+    HISTORY_CENTER_X = 128.5
 
     # State dimensions (width, height)
     STATE_SIZES = {
@@ -139,7 +137,6 @@ class DictationPillOverlay(QWidget):
     COLOR_STOP_RED = QColor("#F0605D")
     COLOR_CANCEL_BG = QColor(255, 255, 255, 46)
     COLOR_DIVIDER = QColor(255, 255, 255, 41)       # rgba(255, 255, 255, 0.16)
-    COLOR_ICON_MUTED = QColor(255, 255, 255, 215)
     COLOR_HOVER_BG = QColor(255, 255, 255, 24)
     COLOR_DOT_INACTIVE = QColor(255, 255, 255, 76)
 
@@ -514,44 +511,36 @@ class DictationPillOverlay(QWidget):
             painter.drawEllipse(dot_center, 2.0, 2.0)
 
     def _paint_menu_contents(self, painter: QPainter, pill_rect: QRectF) -> None:
-        """Render S | 7-bar wave + coral dot | ↺ | ••• quick-menu capsule (168 x 38 px)."""
-        if pill_rect.width() < 120.0:
+        """Render S | 7-bar wave + coral dot | ↺ quick-menu capsule (152 x 38 px)."""
+        if pill_rect.width() < 115.0:
             return
 
         cy = pill_rect.center().y()
         left = pill_rect.left()
 
-        # S logo mark
+        # Left: S logo mark
         self._paint_logo_mark(painter, QRectF(left + 15.0, cy - 8.0, 16.0, 16.0))
 
-        # 7-bar flat wave
-        self._paint_waveform(painter, left + 41.0, cy, heights=self.MENU_WAVE_FLAT)
+        # Slightly wider 7-bar flat wave (2 px wide, 4 px gap = 38 px span)
+        self._paint_waveform(painter, left + 42.0, cy, heights=self.MENU_WAVE_FLAT, bar_gap=4.0)
 
         # Coral status dot (#F0605D)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(self.COLOR_STOP_RED))
-        painter.drawEllipse(QPointF(left + 83.0, cy), 3.0, 3.0)
+        painter.drawEllipse(QPointF(left + 93.0, cy), 3.0, 3.0)
 
         # Subtle 1 px vertical divider
         div_x = left + self.DIVIDER_OFFSET_X
         painter.setPen(QPen(self.COLOR_DIVIDER, 1.0))
         painter.drawLine(QPointF(div_x, cy - 9.0), QPointF(div_x, cy + 9.0))
 
-        # History icon button
+        # Right: History (↺) icon button
         hist_center = QPointF(left + self.HISTORY_CENTER_X, cy)
         if self._hover_zone == "history":
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(self.COLOR_HOVER_BG))
             painter.drawEllipse(hist_center, 12.0, 12.0)
         self._paint_history_icon(painter, hist_center)
-
-        # More (•••) icon button
-        more_center = QPointF(left + self.MORE_CENTER_X, cy)
-        if self._hover_zone == "more":
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(self.COLOR_HOVER_BG))
-            painter.drawEllipse(more_center, 12.0, 12.0)
-        self._paint_more_icon(painter, more_center)
 
     def _paint_cancel_button(self, painter: QPainter, center: QPointF, size: float, opacity: float) -> None:
         """Paint dark grey Cancel circle button or shrunk dot."""
@@ -621,23 +610,20 @@ class DictationPillOverlay(QWidget):
         painter.drawLine(center, QPointF(center.x() + 2.3, center.y() + 1.5))
         painter.restore()
 
-    def _paint_more_icon(self, painter: QPainter, center: QPointF) -> None:
-        """Draw three horizontal ellipsis dots (•••)."""
-        painter.save()
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(self.COLOR_ICON_MUTED))
-        for offset_x in (-4.8, 0.0, 4.8):
-            painter.drawEllipse(QPointF(center.x() + offset_x, center.y()), 1.3, 1.3)
-        painter.restore()
-
-    def _paint_waveform(self, painter: QPainter, start_x: float, cy: float, heights: list[float]) -> None:
-        """Paint vertical white waveform bars (2 px width, 3 px gap, 1 px radius)."""
+    def _paint_waveform(
+        self,
+        painter: QPainter,
+        start_x: float,
+        cy: float,
+        heights: list[float],
+        bar_gap: float = 3.0,
+    ) -> None:
+        """Paint vertical white waveform bars (2 px width, configurable gap, 1 px radius)."""
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(self.COLOR_WHITE))
 
         bar_width = 2.0
-        bar_gap = 3.0
         for i, h in enumerate(heights):
             x = start_x + i * (bar_width + bar_gap)
             y = cy - h / 2.0
@@ -649,22 +635,20 @@ class DictationPillOverlay(QWidget):
     # Mouse Interaction & Hit-Testing
     # -------------------------------------------------------------------------
 
-    def _menu_hit_zone(self, pos: QPointF, pill_rect: QRectF) -> str:
-        """Classify cursor position inside the MENU capsule into left/history/more."""
+    def _hit_zone_for_pos(self, pos: QPointF, pill_rect: QRectF) -> str:
+        """Classify cursor position inside the MENU capsule into 'left' or 'history'."""
         rel_x = pos.x() - pill_rect.left()
-        if rel_x < self.DIVIDER_OFFSET_X:
-            return "left"
-        if rel_x < self.MENU_SPLIT_X:
+        if rel_x >= self.DIVIDER_OFFSET_X:
             return "history"
-        return "more"
+        return "left"
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        """Update subtle hover highlight for History and More buttons in MENU layout."""
+        """Update subtle hover highlight for the History button in MENU layout."""
         pill_rect = QRectF(self.PADDING, self.PADDING, self._current_w, self._current_h)
         hover: str | None = None
         if self._is_menu_layout() and pill_rect.contains(event.position()):
-            zone = self._menu_hit_zone(event.position(), pill_rect)
-            if zone in ("history", "more"):
+            zone = self._hit_zone_for_pos(event.position(), pill_rect)
+            if zone == "history":
                 hover = zone
         if hover != self._hover_zone:
             self._hover_zone = hover
@@ -691,22 +675,18 @@ class DictationPillOverlay(QWidget):
             return
 
         if self._state == PillState.MENU:
-            zone = self._menu_hit_zone(pos, pill_rect)
+            zone = self._hit_zone_for_pos(pos, pill_rect)
             if zone == "history":
                 self.history_clicked.emit()
-            elif zone == "more":
-                self.menu_requested.emit(event.globalPosition().toPoint())
             else:
                 self.menu_dismissed.emit()
             return
 
         if self._state == PillState.IDLE:
             if self._is_always_expanded():
-                zone = self._menu_hit_zone(pos, pill_rect)
+                zone = self._hit_zone_for_pos(pos, pill_rect)
                 if zone == "history":
                     self.history_clicked.emit()
-                elif zone == "more":
-                    self.menu_requested.emit(event.globalPosition().toPoint())
                 else:
                     self.idle_clicked.emit()
             else:
@@ -743,7 +723,7 @@ def main() -> None:
         (PillState.SPEAKING, 2200, "3/6: SPEAKING (134 x 40 px, 10-bar waveform)"),
         (PillState.COLLAPSING, 220, "4/6: COLLAPSING -> auto PROCESSING"),
         (PillState.PROCESSING, 1800, "5/6: PROCESSING (pulsing dots)"),
-        (PillState.MENU, 2200, "6/6: MENU (168 x 38 px quick-menu capsule)"),
+        (PillState.MENU, 2200, "6/6: MENU (152 x 38 px quick-menu capsule)"),
     ]
     seq_idx = 0
 
