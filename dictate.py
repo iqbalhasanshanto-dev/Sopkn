@@ -21,7 +21,6 @@ Architecture & V1 Flow:
 
 from __future__ import annotations
 
-from datetime import datetime
 import fcntl
 import json
 import os
@@ -38,11 +37,11 @@ import AppKit
 import mlx_whisper
 import numpy as np
 from pynput import keyboard
-from PySide6.QtCore import QCoreApplication, QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
+from PySide6.QtWidgets import QApplication
 import sounddevice as sd
 
+from clipboard_ui import ClipboardWindow, PillPopoverMenu
 import config
 from overlay import DictationPillOverlay, PillState
 
@@ -85,6 +84,8 @@ class UiBridge(QObject):
 
     hotkey_toggled = Signal()
     state_changed = Signal(object)  # PillState
+    status_changed = Signal(str)
+    history_updated = Signal()
 
 
 def apply_corrections(text: str) -> str:
@@ -187,13 +188,15 @@ def prune_expired_history(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
             continue
         text = entry.get("text")
         timestamp = entry.get("timestamp")
+        duration = entry.get("duration", 0.0)
         if not isinstance(text, str) or not text.strip():
             continue
         if not isinstance(timestamp, (int, float)):
             continue
         if now - timestamp > ttl_seconds:
             continue
-        valid_entries.append({"text": text, "timestamp": float(timestamp)})
+        dur_val = round(max(0.0, float(duration)), 1) if isinstance(duration, (int, float)) else 0.0
+        valid_entries.append({"text": text, "timestamp": float(timestamp), "duration": dur_val})
 
     return valid_entries[: config.HISTORY_MAX_ITEMS]
 
@@ -223,15 +226,22 @@ def load_history() -> list[dict[str, Any]]:
         return pruned
 
 
-def add_to_history(text: str) -> None:
-    """Prepend a new dictation entry, prune expired entries, and save history.json."""
+def add_to_history(text: str, duration_sec: float = 0.0) -> None:
+    """Prepend a new dictation entry with duration, prune expired entries, and save history.json."""
     cleaned_text = text.strip() if isinstance(text, str) else ""
     if not cleaned_text:
         return
 
     with _history_lock:
         entries = load_history()
-        entries.insert(0, {"text": cleaned_text, "timestamp": time.time()})
+        entries.insert(
+            0,
+            {
+                "text": cleaned_text,
+                "timestamp": time.time(),
+                "duration": round(max(0.0, float(duration_sec)), 1),
+            },
+        )
         pruned = prune_expired_history(entries)
         _write_history_file(pruned)
 
@@ -584,11 +594,15 @@ class DictationApp:
         self.ui_bridge = UiBridge()
         self.ui_bridge.hotkey_toggled.connect(self.handle_hotkey_toggle)
         self.ui_bridge.state_changed.connect(self.overlay.set_state)
+        self.ui_bridge.status_changed.connect(self._apply_ui_status)
+        self.ui_bridge.history_updated.connect(self._refresh_clipboard_window)
 
         # Connect overlay interactive mouse events directly on Qt main thread
         self.overlay.idle_clicked.connect(self._on_pill_idle_clicked)
         self.overlay.cancel_clicked.connect(self._on_pill_cancel_clicked)
         self.overlay.stop_clicked.connect(self._on_pill_stop_clicked)
+        self.overlay.history_clicked.connect(self.open_clipboard_window)
+        self.overlay.menu_requested.connect(self._on_pill_menu_requested)
 
         # Audio recorder (no Qt callbacks inside audio thread)
         self.recorder = AudioRecorder()
@@ -621,35 +635,20 @@ class DictationApp:
         self._app_tracker_timer.timeout.connect(self._record_last_active_app)
         self._app_tracker_timer.start()
 
-        # Context menu on right-clicking the floating Dictation Pill
+        # Custom Popover Menu & Clipboard History Window
         self.use_ollama_cleanup: bool = getattr(config, "USE_OLLAMA_CLEANUP", False)
-        self._pill_menu = QMenu()
-        self._pill_status_action = self._pill_menu.addAction(
-            f"{config.APP_NAME} v{config.APP_VERSION} — Ready"
-        )
-        self._pill_status_action.setEnabled(False)
+        self._current_status = "Ready"
+        self._popover = PillPopoverMenu()
+        self._popover.open_clipboard_requested.connect(self.open_clipboard_window)
+        self._popover.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
+        self._popover.ollama_toggled.connect(self._set_ollama_cleanup)
+        self._popover.restart_requested.connect(lambda: self.restart_and_reexec(QApplication.instance()))
+        self._popover.quit_requested.connect(lambda: self.stop_and_exit(QApplication.instance()))
 
-        self._pill_toggle_action = self._pill_menu.addAction("Start / Stop Dictation")
-        self._pill_toggle_action.triggered.connect(self.handle_hotkey_toggle)
-
-        self._history_menu = self._pill_menu.addMenu("Recent Dictations (8h)")
-        self._history_menu.aboutToShow.connect(self._populate_history_menu)
-
-        self._pill_ollama_action = self._pill_menu.addAction("Ollama Cleanup")
-        self._pill_ollama_action.setCheckable(True)
-        self._pill_ollama_action.setChecked(self.use_ollama_cleanup)
-        self._pill_ollama_action.toggled.connect(self._set_ollama_cleanup)
-
-        self._pill_menu.addSeparator()
-
-        self._pill_restart_action = self._pill_menu.addAction("Restart Spokn")
-        self._pill_restart_action.triggered.connect(lambda: self.restart_and_reexec(QApplication.instance()))
-
-        self._pill_quit_action = self._pill_menu.addAction("Quit Spokn")
-        self._pill_quit_action.triggered.connect(lambda: self.stop_and_exit(QApplication.instance()))
-
-        self.overlay.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.overlay.customContextMenuRequested.connect(self._on_overlay_context_menu)
+        self._clipboard_window = ClipboardWindow(copy_callback=set_clipboard)
+        self._clipboard_window.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
+        self._clipboard_window.ollama_toggled.connect(self._set_ollama_cleanup)
+        self._apply_ui_status("Ready")
 
     def _record_last_active_app(self) -> None:
         """Track the most recent frontmost application that is not Spokn/Python."""
@@ -698,61 +697,41 @@ class DictationApp:
         self.cancel_dictation()
 
     def _set_ollama_cleanup(self, enabled: bool) -> None:
-        """Toggle Ollama post-processing cleanup live."""
+        """Toggle Ollama post-processing cleanup live across popover and clipboard UI."""
         self.use_ollama_cleanup = enabled
-        if hasattr(self, "_pill_ollama_action") and self._pill_ollama_action is not None:
-            self._pill_ollama_action.setChecked(enabled)
+        self._apply_ui_status(self._current_status)
         status = "enabled" if enabled else "disabled"
         print(f"[{config.APP_NAME}] Ollama Cleanup {status}.", flush=True)
 
-    def _on_overlay_context_menu(self, pos: QPoint) -> None:
-        """Display context menu when right-clicking on the pill."""
-        pill_rect = QRectF(
-            self.overlay.PADDING,
-            self.overlay.PADDING,
-            self.overlay._current_w,
-            self.overlay._current_h,
-        )
-        if pill_rect.contains(pos):
-            self._pill_menu.exec(self.overlay.mapToGlobal(pos))
+    def _on_pill_menu_requested(self, _pos: object = None) -> None:
+        """Toggle the custom Popover Menu anchored cleanly above the Dictation Pill."""
+        self._apply_ui_status(self._current_status)
+        self._popover.toggle_above_point(self.overlay.pill_top_center_global())
 
-    def _populate_history_menu(self) -> None:
-        """Reload and prune 8-hour dictation history live when opening the submenu."""
-        self._history_menu.clear()
+    def open_clipboard_window(self) -> None:
+        """Load latest 8-hour dictation history and show the Clipboard Window."""
+        self._refresh_clipboard_window()
+        self._apply_ui_status(self._current_status)
+        self._clipboard_window.show_centered()
+
+    def _refresh_clipboard_window(self) -> None:
+        """Reload and prune history.json into the Clipboard Window cards."""
         entries = load_history()
+        self._clipboard_window.set_entries(entries)
 
-        if not entries:
-            empty_action = self._history_menu.addAction("No dictations in the last 8 hours")
-            empty_action.setEnabled(False)
-            return
-
-        for entry in entries:
-            full_text = entry["text"]
-            local_time = datetime.fromtimestamp(entry["timestamp"]).strftime("%-I:%M %p")
-            single_line = " ".join(full_text.splitlines()).strip()
-            preview = single_line if len(single_line) <= 48 else f"{single_line[:45].rstrip()}..."
-            # Escape '&' so Qt does not treat it as a keyboard mnemonic underline
-            safe_preview = preview.replace("&", "&&")
-            label = f'{local_time} — "{safe_preview}"'
-
-            action = self._history_menu.addAction(label)
-            action.triggered.connect(
-                lambda _checked=False, text=full_text: self._paste_history_entry(text)
-            )
-
-        self._history_menu.addSeparator()
-        clear_action = self._history_menu.addAction("Clear History")
-        clear_action.triggered.connect(lambda _checked=False: clear_history())
-
-    def _paste_history_entry(self, full_text: str) -> None:
-        """Restore target app focus, copy full history entry to clipboard, and paste at cursor."""
-        self._restore_last_active_app()
-        paste_text(full_text, restore_clipboard=False)
+    def _apply_ui_status(self, status: str) -> None:
+        """Update live status on the Qt main thread across Popover and Clipboard windows."""
+        self._current_status = status
+        is_recording = self.recorder.is_recording
+        self._popover.update_status(status, is_recording, self.use_ollama_cleanup)
+        self._clipboard_window.update_status(status, is_recording, self.use_ollama_cleanup)
 
     def _update_tray_status(self, status: str) -> None:
-        """Update live status in the pill context menu."""
-        if hasattr(self, "_pill_status_action") and self._pill_status_action is not None:
-            self._pill_status_action.setText(f"{config.APP_NAME} v{config.APP_VERSION} — {status}")
+        """Thread-safely forward status updates to the Qt main thread UI."""
+        try:
+            self.ui_bridge.status_changed.emit(status)
+        except RuntimeError:
+            pass
 
     def start(self) -> None:
         """Show overlay, start global keyboard listener, and warm up model in background."""
@@ -853,7 +832,8 @@ class DictationApp:
                 print(f"[{config.APP_NAME}] Ready.", flush=True)
                 return
 
-            self.process_audio(audio)
+            duration_sec = len(audio) / config.SAMPLE_RATE
+            self.process_audio(audio, duration_sec=duration_sec)
 
         worker = threading.Thread(
             target=_stop_and_process_worker,
@@ -910,10 +890,14 @@ class DictationApp:
 
             self.overlay.set_audio_level(speech_level)
 
-    def process_audio(self, audio: np.ndarray) -> None:
+    def process_audio(self, audio: np.ndarray, duration_sec: float | None = None) -> None:
         """Transcribe audio on worker thread, apply corrections, and paste text at cursor."""
         with self._lock:
             self.is_processing = True
+
+        recorded_duration = (
+            len(audio) / config.SAMPLE_RATE if duration_sec is None else float(duration_sec)
+        )
 
         try:
             text = self.transcriber.transcribe(audio)
@@ -925,7 +909,11 @@ class DictationApp:
                     text = clean_with_ollama(text)
 
                 if text and text.strip():
-                    add_to_history(text)
+                    add_to_history(text, duration_sec=recorded_duration)
+                    try:
+                        self.ui_bridge.history_updated.emit()
+                    except RuntimeError:
+                        pass
 
                 if getattr(config, "TRAILING_SPACE", True) and text and not text[-1].isspace():
                     text += " "
@@ -1034,6 +1022,8 @@ class DictationApp:
             except Exception:
                 pass
         try:
+            self._popover.close()
+            self._clipboard_window.close()
             self.overlay.close()
         except Exception:
             pass

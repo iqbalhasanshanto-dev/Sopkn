@@ -6,7 +6,7 @@ hotkey bindings, visual overlay, and clipboard injection are defined here.
 
 # Application identity
 APP_NAME = "Spokn"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # Model repository on Hugging Face / MLX
 # Default: High-accuracy multilingual model optimized for Apple Silicon unified memory.
@@ -73,3 +73,8 @@ OLLAMA_TIMEOUT = 1.5
 # Ephemeral local dictation history (auto-expires and permanently deletes old entries)
 HISTORY_TTL_HOURS = 8
 HISTORY_MAX_ITEMS = 25
+
+# Dictation Pill appearance
+# When False, IDLE shows a minimal 36 x 6 px resting bar.
+# When True, IDLE stays in the expanded capsule with logo, flat wave, history, and menu icons.
+PILL_ALWAYS_EXPANDED = False
