@@ -639,7 +639,9 @@ class DictationApp:
         # Custom Popover Menu & Clipboard History Window
         self.use_ollama_cleanup: bool = getattr(config, "USE_OLLAMA_CLEANUP", False)
         self._current_status = "Ready"
-        self._popover = PillPopoverMenu()
+        self._popover = PillPopoverMenu(
+            ignore_rects_provider=lambda: [self.overlay.pill_global_rect()]
+        )
         self._popover.open_clipboard_requested.connect(self.open_clipboard_window)
         self._popover.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
         self._popover.ollama_toggled.connect(self._set_ollama_cleanup)
@@ -647,7 +649,10 @@ class DictationApp:
         self._popover.quit_requested.connect(lambda: self.stop_and_exit(QApplication.instance()))
         self._popover.dismissed.connect(self._sync_idle_or_menu_pill_state)
 
-        self._clipboard_window = ClipboardWindow(copy_callback=set_clipboard)
+        self._clipboard_window = ClipboardWindow(
+            copy_callback=set_clipboard,
+            ignore_rects_provider=lambda: [self.overlay.pill_global_rect()],
+        )
         self._clipboard_window.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
         self._clipboard_window.ollama_toggled.connect(self._set_ollama_cleanup)
         self._clipboard_window.dismissed.connect(self._sync_idle_or_menu_pill_state)

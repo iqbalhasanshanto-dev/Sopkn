@@ -24,6 +24,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -230,7 +231,11 @@ class _FloatingCardBase(QWidget):
     SHADOW_PADDING = 14
     GAP_ABOVE_PILL = 10
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        ignore_rects_provider: Callable[[], list[QRect]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
 
         self.setWindowFlags(
@@ -243,6 +248,8 @@ class _FloatingCardBase(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
+        self._ignore_rects_provider = ignore_rects_provider
+        self._global_click_monitor: object | None = None
         self._is_hiding = False
         self._dismiss_emitted = False
         self._last_hidden_at: float = 0.0
@@ -359,12 +366,68 @@ class _FloatingCardBase(QWidget):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         _configure_nonactivating_panel(self)
+        self._install_global_click_monitor()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
         self._last_hidden_at = time.monotonic()
         self._is_hiding = False
+        self._remove_global_click_monitor()
         self._emit_dismissed_once()
         super().hideEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        if event.type() == QEvent.Type.WindowDeactivate and self.is_effectively_visible():
+            self.hide_animated()
+        super().changeEvent(event)
+
+    def _is_point_inside_ignored_area(self, pos: QPoint) -> bool:
+        """Return True if pos falls inside this card or an ignored region such as the pill."""
+        if self.geometry().contains(pos):
+            return True
+        if self._ignore_rects_provider is not None:
+            return any(rect.contains(pos) for rect in self._ignore_rects_provider())
+        return False
+
+    def _install_global_click_monitor(self) -> None:
+        """Install an AppKit global mouse monitor to dismiss the card on outside clicks."""
+        if self._global_click_monitor is not None or QApplication.platformName() != "cocoa":
+            return
+        try:
+            import AppKit
+
+            left_mask = getattr(AppKit, "NSEventMaskLeftMouseDown", 1 << 1)
+            right_mask = getattr(AppKit, "NSEventMaskRightMouseDown", 1 << 3)
+            mask = left_mask | right_mask
+
+            def _on_global_mouse(_ns_event: object) -> None:
+                if self.is_effectively_visible() and not self._is_point_inside_ignored_area(
+                    QCursor.pos()
+                ):
+                    QTimer.singleShot(0, self.hide_animated)
+
+            ns_event_cls = getattr(AppKit, "NSEvent", None)
+            if ns_event_cls is None:
+                return
+
+            self._global_click_monitor = (
+                ns_event_cls.addGlobalMonitorForEventsMatchingMask_handler_(mask, _on_global_mouse)
+            )
+        except Exception:
+            pass
+
+    def _remove_global_click_monitor(self) -> None:
+        """Remove AppKit global mouse monitor when hidden."""
+        if self._global_click_monitor is None:
+            return
+        try:
+            import AppKit
+
+            ns_event_cls = getattr(AppKit, "NSEvent", None)
+            if ns_event_cls is not None:
+                ns_event_cls.removeMonitor_(self._global_click_monitor)
+        except Exception:
+            pass
+        self._global_click_monitor = None
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -464,12 +527,15 @@ class PillPopoverMenu(_FloatingCardBase):
     GAP_ABOVE_PILL = 10
     CARD_WIDTH = 272
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self,
+        ignore_rects_provider: Callable[[], list[QRect]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(ignore_rects_provider=ignore_rects_provider, parent=parent)
         self.setFixedWidth(self.CARD_WIDTH + self.SHADOW_PADDING * 2)
 
         self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
-        self._global_click_monitor: object | None = None
 
         self._build_ui()
 
@@ -589,58 +655,6 @@ class PillPopoverMenu(_FloatingCardBase):
     def _on_quit(self) -> None:
         self.hide()
         self.quit_requested.emit()
-
-    def showEvent(self, event) -> None:  # type: ignore[override]
-        super().showEvent(event)
-        self._install_global_click_monitor()
-
-    def hideEvent(self, event) -> None:  # type: ignore[override]
-        self._remove_global_click_monitor()
-        super().hideEvent(event)
-
-    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
-        if event.type() == QEvent.Type.WindowDeactivate and self.is_effectively_visible():
-            self.hide_animated()
-        super().changeEvent(event)
-
-    def _install_global_click_monitor(self) -> None:
-        """Install an AppKit global mouse monitor to dismiss popover on outside clicks."""
-        if self._global_click_monitor is not None:
-            return
-        try:
-            import AppKit
-
-            left_mask = getattr(AppKit, "NSEventMaskLeftMouseDown", 1 << 1)
-            right_mask = getattr(AppKit, "NSEventMaskRightMouseDown", 1 << 3)
-            mask = left_mask | right_mask
-
-            def _on_global_mouse(_ns_event: object) -> None:
-                if self.is_effectively_visible() and not self.geometry().contains(QCursor.pos()):
-                    QTimer.singleShot(0, self.hide_animated)
-
-            ns_event_cls = getattr(AppKit, "NSEvent", None)
-            if ns_event_cls is None:
-                return
-
-            self._global_click_monitor = (
-                ns_event_cls.addGlobalMonitorForEventsMatchingMask_handler_(mask, _on_global_mouse)
-            )
-        except Exception:
-            pass
-
-    def _remove_global_click_monitor(self) -> None:
-        """Remove AppKit global mouse monitor when hidden."""
-        if self._global_click_monitor is None:
-            return
-        try:
-            import AppKit
-
-            ns_event_cls = getattr(AppKit, "NSEvent", None)
-            if ns_event_cls is not None:
-                ns_event_cls.removeMonitor_(self._global_click_monitor)
-        except Exception:
-            pass
-        self._global_click_monitor = None
 
 
 # -----------------------------------------------------------------------------
@@ -778,9 +792,10 @@ class ClipboardWindow(_FloatingCardBase):
     def __init__(
         self,
         copy_callback: Callable[[str], None] | None = None,
+        ignore_rects_provider: Callable[[], list[QRect]] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(ignore_rects_provider=ignore_rects_provider, parent=parent)
         self._copy_callback = copy_callback or _default_copy_to_clipboard
         self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
         self._drag_offset: QPoint | None = None
