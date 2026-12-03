@@ -26,6 +26,7 @@ from PySide6.QtCore import (
     QEvent,
     QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSizeF,
     Qt,
@@ -239,6 +240,11 @@ class DictationPillOverlay(QWidget):
         center_x = round(geo.x() + geo.width() / 2.0)
         top_y = round(geo.y() + geo.height() - self.BOTTOM_INSET - target_h)
         return QPoint(center_x, top_y)
+
+    def pill_global_rect(self) -> QRect:
+        """Return the visible pill capsule rectangle in global screen coordinates."""
+        top_left = self.mapToGlobal(QPoint(round(self.PADDING), round(self.PADDING)))
+        return QRect(top_left.x(), top_left.y(), round(self._current_w), round(self._current_h))
 
     def set_state(self, state: PillState) -> None:
         """Transition the pill to a new visual state with a 220 ms spring animation."""
