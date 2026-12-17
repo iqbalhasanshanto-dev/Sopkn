@@ -36,3 +36,7 @@ scratch/
 # User-specific dictionary corrections & ephemeral dictation history
 corrections.json
 history.json
+
+# PyInstaller standalone app build outputs
+build/
+dist/

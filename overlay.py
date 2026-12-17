@@ -47,6 +47,11 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 import config
+from macos_utils import (
+    configure_nonactivating_panel,
+    draw_history_icon,
+    extract_white_logo_mark,
+)
 
 
 class PillState(str, Enum):
@@ -58,48 +63,6 @@ class PillState(str, Enum):
     COLLAPSING = "collapsing"
     PROCESSING = "processing"
     MENU = "menu"
-
-
-def _load_white_logo_mark(logo_path: Path) -> QImage | None:
-    """Extract the crisp white S mark from logo.png with luminance-to-alpha transparency."""
-    if not logo_path.exists():
-        return None
-
-    img = QImage(str(logo_path))
-    if img.isNull():
-        return None
-
-    width, height = img.width(), img.height()
-    min_x, max_x = width, -1
-    min_y, max_y = height, -1
-
-    for y in range(height):
-        for x in range(width):
-            c = img.pixelColor(x, y)
-            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            if lum > 128:
-                min_x = min(min_x, x)
-                max_x = max(max_x, x)
-                min_y = min(min_y, y)
-                max_y = max(max_y, y)
-
-    if min_x > max_x or min_y > max_y:
-        return None
-
-    crop_w = max_x - min_x + 1
-    crop_h = max_y - min_y + 1
-    s_img = QImage(crop_w, crop_h, QImage.Format.Format_ARGB32)
-    s_img.fill(Qt.GlobalColor.transparent)
-
-    for y in range(crop_h):
-        for x in range(crop_w):
-            c = img.pixelColor(min_x + x, min_y + y)
-            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            if lum > 40:
-                alpha = int(min(255.0, lum))
-                s_img.setPixelColor(x, y, QColor(255, 255, 255, alpha))
-
-    return s_img
 
 
 class DictationPillOverlay(QWidget):
@@ -160,7 +123,7 @@ class DictationPillOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
 
-        self._logo_image = _load_white_logo_mark(Path(__file__).parent / "logo.png")
+        self._logo_image = extract_white_logo_mark(config.get_resource_path("logo.png"))
         self._hover_zone: str | None = None
 
         self._state = PillState.IDLE
@@ -365,33 +328,7 @@ class DictationPillOverlay(QWidget):
 
     def _configure_macos_window(self) -> None:
         """Configure native macOS NSWindow so the pill stays visible and non-activating."""
-        if QApplication.platformName() != "cocoa":
-            return
-        try:
-            import AppKit
-            import objc  # type: ignore[import-not-found]
-
-            activation_policy_accessory = getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
-            AppKit.NSApp.setActivationPolicy_(activation_policy_accessory)  # type: ignore[attr-defined]
-
-            ns_floating_level = getattr(AppKit, "NSFloatingWindowLevel", 3)
-            can_join_all_spaces = getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
-            stationary = getattr(AppKit, "NSWindowCollectionBehaviorStationary", 1 << 4)
-            full_screen_aux = getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
-            non_activating_panel = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
-
-            objc_object = getattr(objc, "objc_object", None)
-            ns_view = objc_object(c_void_p=self.winId()) if objc_object is not None else None
-            ns_window = ns_view.window() if ns_view is not None else None
-            if ns_window is not None:
-                ns_window.setHidesOnDeactivate_(False)
-                ns_window.setLevel_(ns_floating_level)
-                ns_window.setStyleMask_(ns_window.styleMask() | non_activating_panel)
-                ns_window.setCollectionBehavior_(
-                    can_join_all_spaces | full_screen_aux | stationary
-                )
-        except Exception as exc:
-            print(f"[{config.APP_NAME}] Notice configuring macOS window: {exc}", flush=True)
+        configure_nonactivating_panel(self, stationary=True, set_accessory_policy=True)
 
     # -------------------------------------------------------------------------
     # Painting
@@ -442,13 +379,12 @@ class DictationPillOverlay(QWidget):
             self._paint_processing_contents(painter, pill_rect)
 
     def _paint_rim_glow(self, painter: QPainter, pill_rect: QRectF, radius: float) -> None:
-        """Paint tight soft white halo passes around the dark capsule."""
+        """Paint a single crisp, subtle 1 px outer rim highlight around the dark capsule."""
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
-        for spread, alpha in ((3.0, 22), (2.0, 30), (1.0, 42)):
-            painter.setBrush(QColor(255, 255, 255, alpha))
-            glow_rect = pill_rect.adjusted(-spread, -spread, spread, spread)
-            painter.drawRoundedRect(glow_rect, radius + spread, radius + spread)
+        painter.setBrush(QColor(255, 255, 255, 22))
+        glow_rect = pill_rect.adjusted(-1.0, -1.0, 1.0, 1.0)
+        painter.drawRoundedRect(glow_rect, radius + 1.0, radius + 1.0)
         painter.restore()
 
     def _paint_shadow(self, painter: QPainter, pill_rect: QRectF, radius: float) -> None:
@@ -597,24 +533,7 @@ class DictationPillOverlay(QWidget):
 
     def _paint_history_icon(self, painter: QPainter, center: QPointF) -> None:
         """Draw crisp counter-clockwise history clock icon."""
-        painter.save()
-        pen = QPen(self.COLOR_WHITE, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        r = 6.0
-        painter.drawArc(QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0), 145 * 16, -290 * 16)
-
-        arrow = QPainterPath()
-        tip = QPointF(center.x() - 4.7, center.y() - 3.3)
-        arrow.moveTo(tip.x() + 0.2, tip.y() - 3.1)
-        arrow.lineTo(tip.x(), tip.y())
-        arrow.lineTo(tip.x() + 3.1, tip.y() + 0.1)
-        painter.drawPath(arrow)
-
-        painter.drawLine(QPointF(center.x(), center.y() - 3.0), center)
-        painter.drawLine(center, QPointF(center.x() + 2.3, center.y() + 1.5))
-        painter.restore()
+        draw_history_icon(painter, center, self.COLOR_WHITE, radius=6.0, pen_width=1.45)
 
     def _paint_waveform(
         self,

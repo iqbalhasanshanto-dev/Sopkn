@@ -5,66 +5,78 @@ Architecture & V1 Flow:
 1. UI Initialization & Model Warm-Up:
    - Initialize PySide6 QApplication and display the DictationPillOverlay in IDLE state.
    - Run MLX Whisper warm-up asynchronously in a background thread so the UI appears instantly.
-2. Press-to-Toggle Dictation (Right Option or Click-to-Toggle):
-   - Press Right Option (HOTKEY) or click the IDLE pill to start microphone recording (LISTENING).
+2. Double-Tap Dictation (Right Command or Click-to-Toggle):
+   - Double-tap Right Command (HOTKEY) or click the IDLE pill to start microphone recording (LISTENING).
    - Audio thread computes RMS volume internally without emitting Qt signals, avoiding deadlocks.
-   - Qt main thread polls latest RMS on a 60 ms timer: transitions to SPEAKING once RMS >= SPEECH_THRESHOLD,
+   - Qt main thread polls latest RMS on a 33 ms timer: transitions to SPEAKING once RMS >= SPEECH_THRESHOLD,
      modulating the live waveform smoothly.
 3. Stop or Cancel:
-   - Press Right Option again (or click Stop on the pill) to stop recording and transition to COLLAPSING -> PROCESSING.
+   - Double-tap Right Command again (or click Stop on the pill) to stop recording and transition to COLLAPSING -> PROCESSING.
    - Click × Cancel at any time to discard audio and immediately return to IDLE.
 4. Local Inference, Corrections & Paste:
    - In-memory float32 audio is transcribed with mlx-whisper on a background thread.
    - Word/phrase corrections from corrections.json are applied automatically.
-   - Copies transcript to clipboard, simulates Cmd+V via osascript, and restores prior clipboard.
+   - Copies transcript to clipboard, posts native Cmd+V via CoreGraphics (Quartz), and restores prior clipboard.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 from typing import Any
-import urllib.request
 import AppKit
-import mlx_whisper
 import numpy as np
 from pynput import keyboard
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 import sounddevice as sd
 
-from clipboard_ui import ClipboardWindow, PillPopoverMenu
+from clipboard_ui import ClipboardWindow, LiveTranscriptCard, PillPopoverMenu
 import config
 from overlay import DictationPillOverlay, PillState
+import postprocess
 
 
-LOCK_FILE_PATH = "/tmp/spokn.lock"
 _lock_file_fd: int | None = None
 
 
-def acquire_single_instance_lock() -> int:
-    """Acquire a non-blocking exclusive file lock on /tmp/spokn.lock.
+def get_lock_file_path() -> Path:
+    """Return the user-scoped single-instance lock file path."""
+    return config.get_app_data_dir() / "spokn.lock"
 
-    If another instance of Spokn is already running, exits cleanly with sys.exit(0)
-    so launching Spokn while it is already active never spawns a conflicting duplicate.
+
+def acquire_single_instance_lock(lock_path: Path | None = None) -> int:
+    """Acquire a non-blocking exclusive user-scoped file lock.
+
+    Exits with 0 only when another instance already holds the lock (BlockingIOError).
+    Fails loudly with exit code 1 on unexpected filesystem/permission OSErrors.
     """
     global _lock_file_fd
+    target = lock_path or get_lock_file_path()
+    fd: int | None = None
     try:
-        fd = os.open(LOCK_FILE_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _lock_file_fd = fd
         return fd
-    except (BlockingIOError, OSError):
+    except BlockingIOError:
+        if fd is not None:
+            os.close(fd)
         print(f"[{config.APP_NAME}] Already running. Exiting duplicate instance.", flush=True)
         sys.exit(0)
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)
+        print(f"[{config.APP_NAME}] Failed to acquire lock file {target}: {exc}", flush=True)
+        sys.exit(1)
 
 
 def release_single_instance_lock() -> None:
@@ -74,8 +86,8 @@ def release_single_instance_lock() -> None:
         try:
             fcntl.flock(_lock_file_fd, fcntl.LOCK_UN)
             os.close(_lock_file_fd)
-        except Exception:
-            pass
+        except OSError as exc:
+            print(f"[{config.APP_NAME}] Warning releasing lock file: {exc}", flush=True)
         _lock_file_fd = None
 
 
@@ -86,94 +98,29 @@ class UiBridge(QObject):
     state_changed = Signal(object)  # PillState
     status_changed = Signal(str)
     history_updated = Signal()
+    live_transcript_updated = Signal(int, str)
+    live_card_hidden = Signal()
 
 
-def apply_corrections(text: str) -> str:
-    """Apply word/phrase replacements from corrections.json using whole-word regex."""
-    if not text or not isinstance(text, str):
-        return ""
-
-    corrections_path = Path(__file__).parent / "corrections.json"
-    if not corrections_path.exists():
-        return text
-
-    try:
-        with open(corrections_path, "r", encoding="utf-8") as f:
-            replacements: dict[str, str] = json.load(f)
-    except Exception as exc:
-        print(f"[{config.APP_NAME}] Warning reading corrections.json: {exc}", flush=True)
-        return text
-
-    corrected = text
-    for pattern, replacement in replacements.items():
-        # Match whole word/phrase with case-insensitivity
-        regex = rf"\b{re.escape(pattern)}\b"
-        corrected = re.sub(regex, replacement, corrected, flags=re.IGNORECASE)
-
-    return corrected
+# Post-processing pipeline lives in postprocess.py (off / clean / smart modes).
 
 
-def clean_with_ollama(text: str) -> str:
-    """Clean transcribed text using a local Ollama model (fix punctuation, remove filler words).
-
-    Falls back immediately and silently to original text if Ollama is unreachable or times out.
-    """
-    if not text or not text.strip():
-        return text
-
-    system_instruction = (
-        "You are an expert speech-to-text post-processor. "
-        "Clean up the following dictated text by fixing punctuation, capitalization, and grammar, "
-        "removing verbal filler words (e.g. 'um', 'uh', 'you know', 'like'), and smoothing stutters. "
-        "Preserve the exact original meaning, vocabulary, and technical terms. "
-        "Output ONLY the cleaned transcription with no surrounding quotes, markdown formatting, or preamble."
-    )
-
-    payload = json.dumps({
-        "model": getattr(config, "OLLAMA_MODEL", "llama3.2:3b"),
-        "prompt": text,
-        "system": system_instruction,
-        "stream": False,
-        "options": {
-            "temperature": 0.1,
-        },
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        getattr(config, "OLLAMA_URL", "http://localhost:11434/api/generate"),
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-
-    try:
-        timeout_sec = getattr(config, "OLLAMA_TIMEOUT", 3.0)
-        with urllib.request.urlopen(req, timeout=timeout_sec) as response:
-            if response.status == 200:
-                body = json.loads(response.read().decode("utf-8"))
-                cleaned = body.get("response", "").strip()
-                if cleaned:
-                    if (cleaned.startswith('"') and cleaned.endswith('"')) or (
-                        cleaned.startswith("'") and cleaned.endswith("'")
-                    ):
-                        cleaned = cleaned[1:-1].strip()
-                    return cleaned
-    except Exception as exc:
-        print(f"[{config.APP_NAME}] Ollama cleanup bypassed ({exc}). Using Whisper output.", flush=True)
-
-    return text
-
-
-HISTORY_FILE_PATH = Path(__file__).parent / "history.json"
 _history_lock = threading.RLock()
+
+
+def get_history_file_path() -> Path:
+    """Resolve history.json lazily on demand (avoids filesystem side effects on import)."""
+    return config.get_data_file("history.json")
 
 
 def _write_history_file(entries: list[dict[str, Any]]) -> None:
     """Persist history entries to history.json with restricted user-only permissions."""
+    history_path = get_history_file_path()
     try:
-        with open(HISTORY_FILE_PATH, "w", encoding="utf-8") as f:
+        with open(history_path, "w", encoding="utf-8") as f:
             json.dump(entries, f, ensure_ascii=False, indent=2)
-        os.chmod(HISTORY_FILE_PATH, 0o600)
-    except Exception as exc:
+        os.chmod(history_path, 0o600)
+    except OSError as exc:
         print(f"[{config.APP_NAME}] Warning writing history.json: {exc}", flush=True)
 
 
@@ -204,13 +151,14 @@ def prune_expired_history(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
 def load_history() -> list[dict[str, Any]]:
     """Load history.json, prune expired entries, and rewrite disk if anything expired."""
     with _history_lock:
-        if not HISTORY_FILE_PATH.exists():
+        history_path = get_history_file_path()
+        if not history_path.exists():
             return []
 
         try:
-            with open(HISTORY_FILE_PATH, "r", encoding="utf-8") as f:
+            with open(history_path, "r", encoding="utf-8") as f:
                 raw_entries = json.load(f)
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             print(f"[{config.APP_NAME}] Warning reading history.json: {exc}", flush=True)
             return []
 
@@ -250,8 +198,8 @@ def clear_history() -> None:
     """Permanently delete local dictation history from disk."""
     with _history_lock:
         try:
-            HISTORY_FILE_PATH.unlink(missing_ok=True)
-        except Exception as exc:
+            get_history_file_path().unlink(missing_ok=True)
+        except OSError as exc:
             print(f"[{config.APP_NAME}] Warning clearing history.json: {exc}", flush=True)
 
 
@@ -368,13 +316,41 @@ class AudioRecorder:
                     flush=True,
                 )
                 self._is_recording = False
-                if self._stream is not None:
-                    try:
-                        self._stream.close()
-                    except Exception:
-                        pass
-                    self._stream = None
+                self._close_stream(stop_first=False)
                 return False
+
+    def _close_stream(self, *, stop_first: bool = True) -> None:
+        """Single teardown path for stopping, aborting if needed, and closing the InputStream."""
+        stream = self._stream
+        if stream is None:
+            return
+        self._stream = None
+        if stop_first:
+            try:
+                stream.stop()
+            except Exception as stop_exc:
+                print(f"[{config.APP_NAME}] Warning stopping audio stream: {stop_exc}", flush=True)
+                try:
+                    stream.abort()
+                except Exception as abort_exc:
+                    print(f"[{config.APP_NAME}] Warning aborting audio stream: {abort_exc}", flush=True)
+        try:
+            stream.close()
+        except Exception as close_exc:
+            print(f"[{config.APP_NAME}] Warning closing audio stream: {close_exc}", flush=True)
+
+    def snapshot_audio(self, min_duration: float = 0.45) -> tuple[np.ndarray | None, int]:
+        """Return a non-destructive normalized float32 snapshot of audio captured so far."""
+        with self._stream_lock:
+            if not self._is_recording or not self._buffer:
+                return None, 0
+
+            audio_int16 = np.concatenate(self._buffer, axis=0).flatten()
+            n_samples = int(len(audio_int16))
+            if n_samples / config.SAMPLE_RATE < min_duration:
+                return None, n_samples
+
+            return audio_int16.astype(np.float32) / 32768.0, n_samples
 
     def stop(self) -> np.ndarray | None:
         """Stop and close the audio stream, then concatenate and normalize captured audio."""
@@ -382,22 +358,7 @@ class AudioRecorder:
             self._is_recording = False
             self._peak_rms = 0.0
             self._peak_bands = [0.0] * 5
-
-            if self._stream is not None:
-                try:
-                    self._stream.stop()
-                except Exception as exc:
-                    print(f"[{config.APP_NAME}] Warning stopping audio stream: {exc}", flush=True)
-                    try:
-                        self._stream.abort()
-                    except Exception:
-                        pass
-                try:
-                    self._stream.close()
-                except Exception as exc:
-                    print(f"[{config.APP_NAME}] Warning closing audio stream: {exc}", flush=True)
-                finally:
-                    self._stream = None
+            self._close_stream(stop_first=True)
 
             if not self._buffer:
                 return None
@@ -420,68 +381,117 @@ class AudioRecorder:
             self._is_recording = False
             self._peak_rms = 0.0
             self._peak_bands = [0.0] * 5
-            if self._stream is not None:
-                try:
-                    self._stream.stop()
-                except Exception as exc:
-                    print(f"[{config.APP_NAME}] Warning stopping audio stream: {exc}", flush=True)
-                    try:
-                        self._stream.abort()
-                    except Exception:
-                        pass
-                try:
-                    self._stream.close()
-                except Exception as exc:
-                    print(f"[{config.APP_NAME}] Warning closing audio stream: {exc}", flush=True)
-                finally:
-                    self._stream = None
+            self._close_stream(stop_first=True)
             self._buffer.clear()
 
 
 class Transcriber:
-    """Manages local speech-to-text inference with mlx-whisper on Apple Silicon."""
+    """Manages local speech-to-text inference on a single dedicated MLX worker thread.
 
-    def __init__(self, model_repo: str = config.MODEL_REPO) -> None:
-        """Initialize Transcriber with the configured Hugging Face / MLX model repo."""
-        self.model_repo = model_repo
+    MLX binds compute streams (e.g. Stream(cpu, 1) / Stream(gpu, 0)) per OS thread.
+    Pinning model loading, warm-up, live preview, and final transcription to one
+    long-lived worker thread guarantees thread-affine MLX streams and naturally
+    serializes Metal inference without cross-thread stream errors.
+    """
 
-    def warm_up(self) -> None:
-        """Warm up the MLX model and Apple Silicon unified memory before live dictation."""
-        print(f"[{config.APP_NAME}] Loading model ({self.model_repo})...", flush=True)
-        try:
-            # 1 second of silent float32 audio at 16kHz
-            silent_audio = np.zeros(config.SAMPLE_RATE, dtype=np.float32)
-            mlx_whisper.transcribe(
-                silent_audio,
-                path_or_hf_repo=self.model_repo,
-                language=config.LANGUAGE,
-                initial_prompt=config.INITIAL_PROMPT,
-            )
-            print(f"[{config.APP_NAME}] Model ready.", flush=True)
-        except Exception as exc:
+    def __init__(self, model_repo: str | None = None, engine: str | None = None) -> None:
+        """Initialize Transcriber with the configured offline MLX engine and model repo."""
+        chosen_engine = (engine or config.ASR_ENGINE).strip().lower()
+        if chosen_engine not in ("parakeet", "whisper"):
             print(
-                f"[{config.APP_NAME}] Warning during model warm-up: {exc}",
+                f"[{config.APP_NAME}] Unknown ASR engine '{chosen_engine}', falling back to 'parakeet'.",
                 flush=True,
             )
+            chosen_engine = "parakeet"
+        self.engine = chosen_engine
+        if model_repo is not None:
+            self.model_repo = model_repo
+        elif self.engine == "parakeet":
+            self.model_repo = config.PARAKEET_MODEL_REPO
+        else:
+            self.model_repo = config.MODEL_REPO
 
-    def transcribe(self, audio: np.ndarray) -> str:
-        """Transcribe a normalized 1D float32 numpy audio buffer to text with language & vocabulary hints."""
-        try:
-            result = mlx_whisper.transcribe(
-                audio,
-                path_or_hf_repo=self.model_repo,
-                language=config.LANGUAGE,
-                initial_prompt=config.INITIAL_PROMPT,
-                condition_on_previous_text=False,
-            )
-            if isinstance(result, dict):
-                text_val = result.get("text", "")
-                if isinstance(text_val, str):
-                    return text_val.strip()
+        self._parakeet_model: Any = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MLXInference")
+
+    def close(self) -> None:
+        """Shut down the dedicated MLX worker thread cleanly."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _ensure_parakeet_loaded(self) -> Any:
+        """Lazily load and cache the parakeet-mlx model on the dedicated MLX worker thread."""
+        if self._parakeet_model is None:
+            from parakeet_mlx import from_pretrained
+
+            self._parakeet_model = from_pretrained(self.model_repo)
+        return self._parakeet_model
+
+    def _transcribe_parakeet(self, audio: np.ndarray) -> str:
+        """Run in-memory Parakeet TDT inference without disk I/O or ffmpeg."""
+        model = self._ensure_parakeet_loaded()
+        hop_length = int(getattr(model.preprocessor_config, "hop_length", 160))
+        if len(audio) < hop_length:
             return ""
+
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        audio_mx = mx.array(audio, dtype=mx.float32)
+        mel = get_logmel(audio_mx, model.preprocessor_config)
+        results = model.generate(mel)
+        if not results:
+            return ""
+        text_val = getattr(results[0], "text", "")
+        return text_val.strip() if isinstance(text_val, str) else ""
+
+    def _transcribe_whisper(self, audio: np.ndarray) -> str:
+        """Run in-memory mlx-whisper inference."""
+        import mlx_whisper
+
+        result = mlx_whisper.transcribe(
+            audio,
+            path_or_hf_repo=self.model_repo,
+            language=config.LANGUAGE,
+            initial_prompt=config.INITIAL_PROMPT,
+            condition_on_previous_text=False,
+        )
+        if isinstance(result, dict):
+            text_val = result.get("text", "")
+            if isinstance(text_val, str):
+                return text_val.strip()
+        return ""
+
+    def _run_inference(self, audio: np.ndarray) -> str:
+        """Execute inference on the dedicated MLX worker thread."""
+        if self.engine == "parakeet":
+            return self._transcribe_parakeet(audio)
+        return self._transcribe_whisper(audio)
+
+    def warm_up(self) -> bool:
+        """Load and warm up the MLX model on the dedicated MLX worker thread."""
+        print(
+            f"[{config.APP_NAME}] Loading {self.engine} model ({self.model_repo})...",
+            flush=True,
+        )
+        try:
+            silent_audio = np.zeros(config.SAMPLE_RATE, dtype=np.float32)
+            self._executor.submit(self._run_inference, silent_audio).result()
+            print(f"[{config.APP_NAME}] Model ready.", flush=True)
+            return True
         except Exception as exc:
             print(
-                f"[{config.APP_NAME}] Transcription error: {exc}",
+                f"[{config.APP_NAME}] Model warm-up failed ({self.engine}): {exc}",
+                flush=True,
+            )
+            return False
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        """Transcribe a normalized 1D float32 numpy audio buffer on the dedicated MLX worker thread."""
+        try:
+            return self._executor.submit(self._run_inference, audio).result()
+        except Exception as exc:
+            print(
+                f"[{config.APP_NAME}] Transcription error ({self.engine}): {exc}",
                 flush=True,
             )
             return ""
@@ -513,55 +523,79 @@ def set_clipboard(text: str) -> None:
     )
 
 
+def is_accessibility_trusted() -> bool:
+    """Return True if macOS Accessibility and PostEvent permissions are granted for this process."""
+    try:
+        import ApplicationServices
+        import Quartz
+
+        ax_ok = bool(ApplicationServices.AXIsProcessTrusted())  # type: ignore[attr-defined]
+        post_ok = (
+            bool(Quartz.CGPreflightPostEventAccess())
+            if hasattr(Quartz, "CGPreflightPostEventAccess")
+            else True
+        )
+        return ax_ok and post_ok
+    except Exception as exc:
+        print(f"[{config.APP_NAME}] Warning checking Accessibility trust: {exc}", flush=True)
+        return False
+
+
+def _send_cmd_v_quartz() -> None:
+    """Post a native Cmd+V keystroke via macOS CoreGraphics (uses Accessibility, not Automation)."""
+    import Quartz
+
+    source = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    key_down = Quartz.CGEventCreateKeyboardEvent(source, config.VK_ANSI_V, True)
+    key_up = Quartz.CGEventCreateKeyboardEvent(source, config.VK_ANSI_V, False)
+    if key_down is None or key_up is None:
+        raise RuntimeError("CGEventCreateKeyboardEvent returned None")
+    Quartz.CGEventSetFlags(key_down, Quartz.kCGEventFlagMaskCommand)
+    Quartz.CGEventSetFlags(key_up, Quartz.kCGEventFlagMaskCommand)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)
+    time.sleep(0.015)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_up)
+
+
 def paste_text(text: str, restore_clipboard: bool = True) -> bool:
-    """Copy text to clipboard, simulate Cmd+V via osascript, and optionally restore prior clipboard."""
+    """Copy text to clipboard, post native Cmd+V via CoreGraphics, and restore prior clipboard."""
+    if not is_accessibility_trusted():
+        print(
+            f"[{config.APP_NAME}] Paste skipped: Accessibility permission not granted. "
+            f"Enable Spokn in System Settings -> Privacy & Security -> Accessibility.",
+            flush=True,
+        )
+        return False
+
     previous_clipboard = get_clipboard() if restore_clipboard else None
     try:
         set_clipboard(text)
-        subprocess.run(
-            [
-                "osascript",
-                "-e",
-                'tell application "System Events" to keystroke "v" using command down',
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        time.sleep(0.06)
+        _send_cmd_v_quartz()
         if restore_clipboard:
             time.sleep(config.CLIPBOARD_RESTORE_DELAY)
         return True
     except Exception as exc:
-        print(
-            f"[{config.APP_NAME}] Failed to paste text: {exc}\n"
-            f"Please ensure Accessibility permissions are granted under "
-            f"System Settings -> Privacy & Security -> Accessibility.",
-            flush=True,
-        )
+        print(f"[{config.APP_NAME}] Failed to paste text via CoreGraphics: {exc}", flush=True)
         return False
     finally:
         if restore_clipboard and previous_clipboard is not None:
             try:
                 set_clipboard(previous_clipboard)
-            except Exception:
-                pass
+            except Exception as restore_exc:
+                print(f"[{config.APP_NAME}] Warning restoring clipboard: {restore_exc}", flush=True)
 
 
 def is_target_hotkey(key: keyboard.Key | keyboard.KeyCode | None) -> bool:
-    """Return True if the pressed key matches the configured hotkey.
-
-    Handles special macOS keycodes:
-    - cmd_r: Key.cmd_r or virtual keycode 54 (Right Command).
-    - f5: Key.f5 or virtual keycodes 96 (standard F5) and 176 (Apple Silicon Mic key).
-    """
+    """Return True if the pressed key matches the configured hotkey."""
     if key is None:
         return False
 
     if config.HOTKEY == "cmd_r":
-        return key == keyboard.Key.cmd_r or getattr(key, "vk", None) == 54
+        return key == keyboard.Key.cmd_r or getattr(key, "vk", None) == config.VK_CMD_R
 
     if config.HOTKEY == "f5":
-        return key == keyboard.Key.f5 or getattr(key, "vk", None) in (96, 176)
+        return key == keyboard.Key.f5 or getattr(key, "vk", None) in config.VK_F5_CODES
 
     target = getattr(keyboard.Key, config.HOTKEY, None)
     return key == target if target is not None else False
@@ -596,6 +630,8 @@ class DictationApp:
         self.ui_bridge.state_changed.connect(self.overlay.set_state)
         self.ui_bridge.status_changed.connect(self._apply_ui_status)
         self.ui_bridge.history_updated.connect(self._refresh_clipboard_window)
+        self.ui_bridge.live_transcript_updated.connect(self._on_live_transcript_updated)
+        self.ui_bridge.live_card_hidden.connect(self._hide_live_card)
 
         # Connect overlay interactive mouse events directly on Qt main thread
         self.overlay.idle_clicked.connect(self._on_pill_idle_clicked)
@@ -613,6 +649,14 @@ class DictationApp:
         self._level_timer.setInterval(33)
         self._level_timer.timeout.connect(self._poll_audio_level)
 
+        # Live transcript preview timer (runs periodic Stage 1 preview while recording)
+        self._recording_generation: int = 0
+        self._live_preview_busy: bool = False
+        self._last_preview_samples: int = 0
+        self._live_preview_timer = QTimer()
+        self._live_preview_timer.setInterval(config.LIVE_TRANSCRIPT_INTERVAL_MS)
+        self._live_preview_timer.timeout.connect(self._poll_live_preview)
+
         # State tracking
         self.is_ready = False
         self.is_processing = False
@@ -626,25 +670,21 @@ class DictationApp:
         self._other_key_pressed: bool = False
         self._hotkey_is_down: bool = False
 
-        # Last active third-party application tracking (for focus restoration)
+        # Event-driven tracking of the last active non-Spokn application
         self._last_active_app: Any = None
+        self._workspace_observer: Any = None
         self._record_last_active_app()
-
-        # Polling timer to keep last active app updated every 300 ms
-        self._app_tracker_timer = QTimer(self.overlay)
-        self._app_tracker_timer.setInterval(300)
-        self._app_tracker_timer.timeout.connect(self._record_last_active_app)
-        self._app_tracker_timer.start()
+        self._install_workspace_observer()
 
         # Custom Popover Menu & Clipboard History Window
-        self.use_ollama_cleanup: bool = getattr(config, "USE_OLLAMA_CLEANUP", False)
+        self.postprocess_mode: str = postprocess.load_postprocess_mode()
         self._current_status = "Ready"
         self._popover = PillPopoverMenu(
             ignore_rects_provider=lambda: [self.overlay.pill_global_rect()]
         )
         self._popover.open_clipboard_requested.connect(self.open_clipboard_window)
         self._popover.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
-        self._popover.ollama_toggled.connect(self._set_ollama_cleanup)
+        self._popover.postprocess_mode_changed.connect(self._set_postprocess_mode)
         self._popover.restart_requested.connect(lambda: self.restart_and_reexec(QApplication.instance()))
         self._popover.quit_requested.connect(lambda: self.stop_and_exit(QApplication.instance()))
         self._popover.dismissed.connect(self._sync_idle_or_menu_pill_state)
@@ -654,40 +694,76 @@ class DictationApp:
             ignore_rects_provider=lambda: [self.overlay.pill_global_rect()],
         )
         self._clipboard_window.toggle_dictation_requested.connect(self.handle_hotkey_toggle)
-        self._clipboard_window.ollama_toggled.connect(self._set_ollama_cleanup)
+        self._clipboard_window.postprocess_mode_changed.connect(self._set_postprocess_mode)
         self._clipboard_window.dismissed.connect(self._sync_idle_or_menu_pill_state)
-        self._apply_ui_status("Ready")
+        self._live_card = LiveTranscriptCard()
+        self._apply_ui_status("Loading model...")
+
+    def _install_workspace_observer(self) -> None:
+        """Observe macOS app activations without a polling timer."""
+        try:
+            nc = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()  # type: ignore[attr-defined]
+            notif_name = getattr(
+                AppKit,
+                "NSWorkspaceDidActivateApplicationNotification",
+                "NSWorkspaceDidActivateApplicationNotification",
+            )
+            app_key = getattr(
+                AppKit,
+                "NSWorkspaceApplicationKey",
+                "NSWorkspaceApplicationKey",
+            )
+
+            def _on_app_activated(notification: Any) -> None:
+                user_info = notification.userInfo() if notification is not None else None
+                app = user_info.get(app_key) if user_info is not None else None
+                if app is not None and app.processIdentifier() != os.getpid():
+                    self._last_active_app = app
+
+            self._workspace_observer = nc.addObserverForName_object_queue_usingBlock_(
+                notif_name, None, None, _on_app_activated
+            )
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning installing workspace observer: {exc}", flush=True)
+
+    def _remove_workspace_observer(self) -> None:
+        """Unregister the NSWorkspace activation observer on shutdown."""
+        if self._workspace_observer is None:
+            return
+        try:
+            nc = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()  # type: ignore[attr-defined]
+            nc.removeObserver_(self._workspace_observer)
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning removing workspace observer: {exc}", flush=True)
+        self._workspace_observer = None
 
     def _record_last_active_app(self) -> None:
-        """Track the most recent frontmost application that is not Spokn/Python."""
+        """Capture the initial frontmost application that is not Spokn."""
         try:
-            import os
-            import AppKit
-
             workspace = AppKit.NSWorkspace.sharedWorkspace()  # type: ignore[attr-defined]
             front_app = workspace.frontmostApplication()
             if front_app is not None and front_app.processIdentifier() != os.getpid():
                 self._last_active_app = front_app
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning reading frontmost app: {exc}", flush=True)
 
     def _restore_last_active_app(self) -> None:
-        """Re-activate the last active non-Spokn app so cursor focus is restored."""
+        """Re-activate the last active non-Spokn app only if Spokn itself is frontmost."""
         try:
-            import os
-            import AppKit
+            workspace = AppKit.NSWorkspace.sharedWorkspace()  # type: ignore[attr-defined]
+            front_app = workspace.frontmostApplication()
+            if front_app is not None and front_app.processIdentifier() != os.getpid():
+                return
 
-            if self._last_active_app is None:
-                self._record_last_active_app()
-
-            if self._last_active_app is None:
+            target = self._last_active_app
+            if target is None or (hasattr(target, "isTerminated") and target.isTerminated()):
                 return
 
             # NSApplicationActivateIgnoringOtherApps = 1 << 1
-            self._last_active_app.activateWithOptions_(1 << 1)
+            target.activateWithOptions_(1 << 1)
             time.sleep(0.08)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning restoring active app: {exc}", flush=True)
 
     def _on_pill_idle_clicked(self) -> None:
         """Pill clicked while idle -> restore target app focus and start recording."""
@@ -704,12 +780,11 @@ class DictationApp:
         self._restore_last_active_app()
         self.cancel_dictation()
 
-    def _set_ollama_cleanup(self, enabled: bool) -> None:
-        """Toggle Ollama post-processing cleanup live across popover and clipboard UI."""
-        self.use_ollama_cleanup = enabled
+    def _set_postprocess_mode(self, mode: str) -> None:
+        """Update and persist the offline post-processing mode across popover and clipboard UI."""
+        self.postprocess_mode = postprocess.save_postprocess_mode(mode)
         self._apply_ui_status(self._current_status)
-        status = "enabled" if enabled else "disabled"
-        print(f"[{config.APP_NAME}] Ollama Cleanup {status}.", flush=True)
+        print(f"[{config.APP_NAME}] Post-processing mode set to '{self.postprocess_mode}'.", flush=True)
 
     def _resting_pill_state(self) -> PillState:
         """Return MENU if popover or clipboard window is open, otherwise IDLE."""
@@ -773,8 +848,8 @@ class DictationApp:
         """Update live status on the Qt main thread across Popover and Clipboard windows."""
         self._current_status = status
         is_recording = self.recorder.is_recording
-        self._popover.update_status(status, is_recording, self.use_ollama_cleanup)
-        self._clipboard_window.update_status(status, is_recording, self.use_ollama_cleanup)
+        self._popover.update_status(status, is_recording, self.postprocess_mode)
+        self._clipboard_window.update_status(status, is_recording, self.postprocess_mode)
 
     def _update_tray_status(self, status: str) -> None:
         """Thread-safely forward status updates to the Qt main thread UI."""
@@ -788,17 +863,14 @@ class DictationApp:
         self.overlay.show()
 
         # Check accessibility permissions
-        try:
-            import ApplicationServices
-            if not ApplicationServices.AXIsProcessTrusted():  # type: ignore[attr-defined]
-                print(
-                    f"[{config.APP_NAME}] Warning: macOS Accessibility permissions are not yet enabled for Spokn.\n"
-                    f"    Please grant access in System Settings -> Privacy & Security -> Accessibility\n"
-                    f"    so Spokn can monitor Right Command double-taps and paste text automatically.",
-                    flush=True,
-                )
-        except Exception:
-            pass
+        if not is_accessibility_trusted():
+            self._apply_ui_status("Grant Accessibility")
+            print(
+                f"[{config.APP_NAME}] Warning: macOS Accessibility permissions are not yet enabled for Spokn.\n"
+                f"    Please grant access in System Settings -> Privacy & Security -> Accessibility\n"
+                f"    so Spokn can monitor Right Command double-taps and paste text automatically.",
+                flush=True,
+            )
 
         # Start pynput global keyboard listener in background thread
         self._listener = keyboard.Listener(
@@ -809,9 +881,15 @@ class DictationApp:
 
         # Run model warm-up in a background thread so the UI is immediately visible
         def _warmup_worker() -> None:
-            self.transcriber.warm_up()
+            ok = self.transcriber.warm_up()
+            if not ok:
+                self._update_tray_status("Model load failed")
+                return
             with self._lock:
                 self.is_ready = True
+            self._update_tray_status(
+                "Ready" if is_accessibility_trusted() else "Grant Accessibility"
+            )
             print(
                 f"[{config.APP_NAME} v{config.APP_VERSION}] Ready. Double-tap Right Command or click pill to talk (Ctrl+C to quit).",
                 flush=True,
@@ -836,17 +914,83 @@ class DictationApp:
             self.start_dictation()
 
     def start_dictation(self) -> None:
-        """Start audio recording, transition UI to LISTENING state, and start RMS polling."""
+        """Start audio recording, transition UI to LISTENING state, and start RMS + live preview polling."""
         with self._lock:
             if not self.is_ready or self.recorder.is_recording or self.is_processing:
                 return
 
+        if self._popover.is_effectively_visible():
+            self._popover.hide_immediately_for_handoff()
+        if self._clipboard_window.is_effectively_visible():
+            self._clipboard_window.hide_immediately_for_handoff()
+
         if self.recorder.start():
+            self._recording_generation += 1
+            self._last_preview_samples = 0
             self._current_state = PillState.LISTENING
             self.overlay.set_state(PillState.LISTENING)
             self._update_tray_status("Listening")
             self._level_timer.start()
+            if config.LIVE_TRANSCRIPT_ENABLED:
+                self._live_card.start_session(self.overlay.pill_top_center_global())
+                self._live_preview_timer.start()
             print(f"[{config.APP_NAME}] Listening...", flush=True)
+
+    def _poll_live_preview(self) -> None:
+        """Periodically snapshot captured audio and run Stage 1 cleaned live preview on a worker thread."""
+        if (
+            not config.LIVE_TRANSCRIPT_ENABLED
+            or not self.recorder.is_recording
+            or self.is_processing
+            or self._live_preview_busy
+        ):
+            return
+
+        audio, n_samples = self.recorder.snapshot_audio(min_duration=0.45)
+        if audio is None:
+            return
+        if n_samples - self._last_preview_samples < int(config.SAMPLE_RATE * 0.25):
+            return
+
+        self._live_preview_busy = True
+        self._last_preview_samples = n_samples
+        generation = self._recording_generation
+        preview_mode = "off" if self.postprocess_mode == "off" else "clean"
+
+        def _preview_worker() -> None:
+            try:
+                raw_text = self.transcriber.transcribe(audio)
+                cleaned = (
+                    postprocess.process_transcript(raw_text, mode=preview_mode)
+                    if raw_text
+                    else ""
+                )
+                if cleaned:
+                    try:
+                        self.ui_bridge.live_transcript_updated.emit(generation, cleaned)
+                    except RuntimeError:
+                        pass
+            finally:
+                self._live_preview_busy = False
+
+        threading.Thread(
+            target=_preview_worker,
+            daemon=True,
+            name="LivePreviewThread",
+        ).start()
+
+    def _on_live_transcript_updated(self, generation: int, text: str) -> None:
+        """Apply a live preview transcript update on the Qt main thread if still current."""
+        if generation != self._recording_generation or not self.recorder.is_recording:
+            return
+        self._live_card.set_transcript(
+            text,
+            anchor_global=self.overlay.pill_top_center_global(),
+        )
+
+    def _hide_live_card(self) -> None:
+        """Hide the floating live transcript card smoothly on the Qt main thread."""
+        self._live_card.hide_animated()
 
     def stop_dictation(self) -> None:
         """Stop recording, trigger COLLAPSING -> PROCESSING immediately, and transcribe on worker thread."""
@@ -856,9 +1000,15 @@ class DictationApp:
             self.is_processing = True
 
         # Immediately update UI state on Qt main thread without waiting for PortAudio
+        self._recording_generation += 1
         self._level_timer.stop()
+        self._live_preview_timer.stop()
         self.overlay.set_audio_bands([0.0] * 10)
         self.overlay.set_audio_level(0.0)
+        if config.LIVE_TRANSCRIPT_ENABLED:
+            self._live_card.set_status(
+                "Formatting..." if self.postprocess_mode == "smart" else "Finishing..."
+            )
 
         # Transition to COLLAPSING (which auto-morphs to PROCESSING after 220 ms)
         self._current_state = PillState.PROCESSING
@@ -876,6 +1026,7 @@ class DictationApp:
                     self._current_state = resting_state
                 self._update_tray_status("Ready")
                 try:
+                    self.ui_bridge.live_card_hidden.emit()
                     self.ui_bridge.state_changed.emit(resting_state)
                 except RuntimeError:
                     pass
@@ -900,7 +1051,10 @@ class DictationApp:
                 return
 
         # Immediately reset UI state on Qt main thread
+        self._recording_generation += 1
         self._level_timer.stop()
+        self._live_preview_timer.stop()
+        self._live_card.hide_animated()
         self.overlay.set_audio_bands([0.0] * 10)
         self.overlay.set_audio_level(0.0)
         resting_state = self._resting_pill_state()
@@ -929,16 +1083,16 @@ class DictationApp:
             self._current_state = PillState.SPEAKING
             self.overlay.set_state(PillState.SPEAKING)
 
-        # Modulate live 60 FPS waveform with calibrated MacBook Air mic sensitivity
+        # Modulate live 60 FPS waveform using calibrated thresholds from config.py
         if self._current_state in (PillState.LISTENING, PillState.SPEAKING):
-            NOISE_FLOOR = 0.0015
-            PEAK_SPEECH = 0.024
+            noise_floor = config.MIC_NOISE_FLOOR
+            peak_speech = config.MIC_PEAK_SPEECH
 
-            if rms <= NOISE_FLOOR:
+            if rms <= noise_floor:
                 speech_level = 0.0
             else:
-                raw_norm = min(1.0, max(0.0, (rms - NOISE_FLOOR) / (PEAK_SPEECH - NOISE_FLOOR)))
-                speech_level = raw_norm ** 0.55
+                raw_norm = min(1.0, max(0.0, (rms - noise_floor) / (peak_speech - noise_floor)))
+                speech_level = raw_norm ** config.MIC_LEVEL_EXPONENT
 
             self.overlay.set_audio_level(speech_level)
 
@@ -950,15 +1104,14 @@ class DictationApp:
         recorded_duration = (
             len(audio) / config.SAMPLE_RATE if duration_sec is None else float(duration_sec)
         )
+        final_status = "Ready"
 
         try:
             text = self.transcriber.transcribe(audio)
             if not text:
                 print(f"[{config.APP_NAME}] No speech detected.", flush=True)
             else:
-                text = apply_corrections(text)
-                if self.use_ollama_cleanup:
-                    text = clean_with_ollama(text)
+                text = postprocess.process_transcript(text, mode=self.postprocess_mode)
 
                 if text and text.strip():
                     add_to_history(text, duration_sec=recorded_duration)
@@ -972,18 +1125,20 @@ class DictationApp:
 
                 print(f"[{config.APP_NAME}] Transcribed: {text}", flush=True)
                 self._restore_last_active_app()
-                paste_text(text)
+                if not paste_text(text):
+                    final_status = "Paste failed — check Accessibility"
         finally:
             resting_state = self._resting_pill_state()
             with self._lock:
                 self.is_processing = False
                 self._current_state = resting_state
-            self._update_tray_status("Ready")
+            self._update_tray_status(final_status)
             try:
+                self.ui_bridge.live_card_hidden.emit()
                 self.ui_bridge.state_changed.emit(resting_state)
             except RuntimeError:
                 pass
-            print(f"[{config.APP_NAME}] Ready.", flush=True)
+            print(f"[{config.APP_NAME}] {final_status}.", flush=True)
 
     # -------------------------------------------------------------------------
     # Hotkey Event Callbacks (Executed on pynput background listener thread)
@@ -1038,62 +1193,65 @@ class DictationApp:
     def restart_and_reexec(self, app: QCoreApplication | None) -> None:
         """Cleanly shut down Spokn, release the instance lock, and re-exec the process."""
         print(f"\n[{config.APP_NAME}] Restarting...", flush=True)
-        try:
-            self.stop_and_exit(app, do_sys_exit=False)
-        except Exception:
-            pass
+        self.stop_and_exit(app, do_sys_exit=False)
         release_single_instance_lock()
         try:
-            os.execv(sys.executable, [sys.executable, *sys.argv])
-        except Exception as exc:
+            if config.is_frozen():
+                os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+            else:
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+        except OSError as exc:
             print(f"[{config.APP_NAME}] Restart failed: {exc}", flush=True)
-            os._exit(1)
+            sys.exit(1)
 
     def stop_and_exit(self, app: QCoreApplication | None, do_sys_exit: bool = True) -> None:
-        """Clean up audio, listener, overlay, and lock, then exit the application."""
+        """Clean up audio, listener, workspace observer, overlay, and lock, then exit."""
         print(f"\n[{config.APP_NAME}] Exiting cleanly...", flush=True)
-        try:
-            self._level_timer.stop()
-        except Exception:
-            pass
-        try:
-            self._app_tracker_timer.stop()
-        except Exception:
-            pass
-        try:
-            self.overlay.set_audio_bands([0.0] * 10)
-        except Exception:
-            pass
+        self._level_timer.stop()
+        self._live_preview_timer.stop()
+        self._remove_workspace_observer()
+        self.overlay.set_audio_bands([0.0] * 10)
+
         if self.recorder.is_recording:
-            try:
-                self.recorder.cancel()
-            except Exception:
-                pass
+            self.recorder.cancel()
+
         if self._listener is not None and self._listener.is_alive():
             try:
                 self._listener.stop()
-            except Exception:
-                pass
-        try:
-            self._popover.close()
-            self._clipboard_window.close()
-            self.overlay.close()
-        except Exception:
-            pass
+            except Exception as exc:
+                print(f"[{config.APP_NAME}] Warning stopping keyboard listener: {exc}", flush=True)
+
+        self.transcriber.close()
+        self._live_card.close()
+        self._popover.close()
+        self._clipboard_window.close()
+        self.overlay.close()
         release_single_instance_lock()
 
         if do_sys_exit:
             if app is not None:
-                try:
-                    app.quit()
-                except Exception:
-                    pass
-            # Immediate Force Quit fallback so background threads or PortAudio handles never hang
-            os._exit(0)
+                app.quit()
+            else:
+                sys.exit(0)
+
+
+def _setup_frozen_logging() -> None:
+    """Redirect stdout/stderr to ~/Library/Logs/Spokn.log when running as a standalone .app."""
+    if not config.is_frozen():
+        return
+    try:
+        log_dir = Path.home() / "Library" / "Logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_dir / f"{config.APP_NAME}.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = log_file
+        sys.stderr = log_file
+    except OSError as exc:
+        print(f"[{config.APP_NAME}] Warning setting up frozen log file: {exc}", flush=True)
 
 
 def main() -> None:
     """Entry point for Spokn."""
+    _setup_frozen_logging()
     # Ensure only a single instance of Spokn runs at any time
     acquire_single_instance_lock()
 
@@ -1101,11 +1259,10 @@ def main() -> None:
 
     # Set macOS accessory activation policy immediately before constructing any UI elements
     try:
-        import AppKit
         activation_policy_accessory = getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
         AppKit.NSApp.setActivationPolicy_(activation_policy_accessory)  # type: ignore[attr-defined]
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[{config.APP_NAME}] Warning setting accessory policy: {exc}", flush=True)
 
     # Heartbeat timer so Python signal handlers can execute inside Qt event loop
     heartbeat_timer = QTimer()

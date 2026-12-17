@@ -24,10 +24,14 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
+
+import config
 
 
-APP_NAME = "Spokn"
-BUNDLE_ID = "com.spokn.app"
+APP_NAME = config.APP_NAME
+APP_VERSION = config.APP_VERSION
+BUNDLE_ID = config.BUNDLE_ID
 APP_PATH = Path("/Applications") / f"{APP_NAME}.app"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 LAUNCH_AGENT_PLIST = LAUNCH_AGENTS_DIR / f"{BUNDLE_ID}.plist"
@@ -37,90 +41,19 @@ LOG_PATH = Path.home() / "Library" / "Logs" / f"{APP_NAME}.log"
 def generate_squircle_png(logo_path: Path, output_png_path: Path) -> bool:
     """Render a 1024x1024 macOS squircle icon with the bold white S symbol."""
     try:
-        from PySide6.QtGui import QImage, QColor, QPainter, QPen, QBrush
-        from PySide6.QtCore import Qt, QRectF
+        from PySide6.QtCore import QRectF, Qt
+        from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen
+        from macos_utils import extract_white_logo_mark
     except ImportError:
-        # Fallback to invoking .venv python if running under system python without PySide6
-        venv_python = logo_path.parent / ".venv" / "bin" / "python"
-        if venv_python.exists():
-            script = f"""
-from PySide6.QtGui import QImage, QColor, QPainter, QPen, QBrush
-from PySide6.QtCore import Qt, QRectF
-img = QImage('{logo_path}')
-min_x, max_x = img.width(), 0
-min_y, max_y = img.height(), 0
-for y in range(img.height()):
-    for x in range(img.width()):
-        c = QColor(img.pixel(x, y))
-        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-        if lum > 128:
-            if x < min_x: min_x = x
-            if x > max_x: max_x = x
-            if y < min_y: min_y = y
-            if y > max_y: max_y = y
-crop_w = max_x - min_x + 1
-crop_h = max_y - min_y + 1
-s_img = QImage(crop_w, crop_h, QImage.Format.Format_ARGB32)
-s_img.fill(Qt.GlobalColor.transparent)
-for y in range(crop_h):
-    for x in range(crop_w):
-        c = QColor(img.pixel(min_x + x, min_y + y))
-        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-        if lum > 40:
-            alpha = int(min(255, lum))
-            s_img.setPixelColor(x, y, QColor(255, 255, 255, alpha))
-canvas = QImage(1024, 1024, QImage.Format.Format_ARGB32)
-canvas.fill(Qt.GlobalColor.transparent)
-painter = QPainter(canvas)
-painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-squircle_rect = QRectF(92.0, 92.0, 840.0, 840.0)
-pen = QPen(QColor(255, 255, 255, 31), 2.0)
-painter.setPen(pen)
-painter.setBrush(QBrush(QColor('#0A0A0A')))
-painter.drawRoundedRect(squircle_rect, 185.0, 185.0)
-s_rect = QRectF(252.0, 252.0, 520.0, 520.0)
-painter.drawImage(s_rect, s_img)
-painter.end()
-canvas.save('{output_png_path}')
-"""
-            res = subprocess.run([str(venv_python), "-c", script], capture_output=True)
-            return res.returncode == 0
+        print(
+            "[!] PySide6 is required to render the app icon. "
+            "Run with the project virtualenv: .venv/bin/python install_app.py"
+        )
         return False
 
-    img = QImage(str(logo_path))
-    if img.isNull():
+    s_img = extract_white_logo_mark(logo_path)
+    if s_img is None:
         return False
-
-    min_x, max_x = img.width(), 0
-    min_y, max_y = img.height(), 0
-
-    for y in range(img.height()):
-        for x in range(img.width()):
-            c = QColor(img.pixel(x, y))
-            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            if lum > 128:
-                if x < min_x: min_x = x
-                if x > max_x: max_x = x
-                if y < min_y: min_y = y
-                if y > max_y: max_y = y
-
-    if min_x > max_x or min_y > max_y:
-        min_x, max_x, min_y, max_y = 0, img.width() - 1, 0, img.height() - 1
-
-    crop_w = max_x - min_x + 1
-    crop_h = max_y - min_y + 1
-
-    s_img = QImage(crop_w, crop_h, QImage.Format.Format_ARGB32)
-    s_img.fill(Qt.GlobalColor.transparent)
-
-    for y in range(crop_h):
-        for x in range(crop_w):
-            c = QColor(img.pixel(min_x + x, min_y + y))
-            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            if lum > 40:
-                alpha = int(min(255, lum))
-                s_img.setPixelColor(x, y, QColor(255, 255, 255, alpha))
 
     canvas = QImage(1024, 1024, QImage.Format.Format_ARGB32)
     canvas.fill(Qt.GlobalColor.transparent)
@@ -150,75 +83,96 @@ def generate_icns(logo_path: Path, output_icns_path: Path) -> bool:
         print(f"[!] logo.png not found at {logo_path}, skipping .icns generation.")
         return False
 
-    temp_dir = Path("/tmp") / "spokn_icon_build"
-    iconset_dir = temp_dir / "Spokn.iconset"
-    master_png = temp_dir / "Spokn_1024.png"
-
     try:
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir)
-        iconset_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="spokn_icon_") as tmp:
+            temp_dir = Path(tmp)
+            iconset_dir = temp_dir / "Spokn.iconset"
+            master_png = temp_dir / "Spokn_1024.png"
+            iconset_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Render 1024x1024 macOS squircle PNG with bold white S
-        if not generate_squircle_png(logo_path, master_png):
-            print("[!] Failed to render master squircle PNG.")
-            return False
+            # 1. Render 1024x1024 macOS squircle PNG with bold white S
+            if not generate_squircle_png(logo_path, master_png):
+                print("[!] Failed to render master squircle PNG.")
+                return False
 
-        # 2. Standard macOS iconset dimensions
-        sizes = [
-            ("icon_16x16.png", 16),
-            ("icon_16x16@2x.png", 32),
-            ("icon_32x32.png", 32),
-            ("icon_32x32@2x.png", 64),
-            ("icon_128x128.png", 128),
-            ("icon_128x128@2x.png", 256),
-            ("icon_256x256.png", 256),
-            ("icon_256x256@2x.png", 512),
-            ("icon_512x512.png", 512),
-            ("icon_512x512@2x.png", 1024),
-        ]
+            # 2. Standard macOS iconset dimensions
+            sizes = [
+                ("icon_16x16.png", 16),
+                ("icon_16x16@2x.png", 32),
+                ("icon_32x32.png", 32),
+                ("icon_32x32@2x.png", 64),
+                ("icon_128x128.png", 128),
+                ("icon_128x128@2x.png", 256),
+                ("icon_256x256.png", 256),
+                ("icon_256x256@2x.png", 512),
+                ("icon_512x512.png", 512),
+                ("icon_512x512@2x.png", 1024),
+            ]
 
-        for filename, size in sizes:
-            out_file = iconset_dir / filename
-            subprocess.run(
-                [
-                    "sips",
-                    "-z",
-                    str(size),
-                    str(size),
-                    str(master_png),
-                    "--out",
-                    str(out_file),
-                ],
-                check=True,
+            for filename, size in sizes:
+                out_file = iconset_dir / filename
+                subprocess.run(
+                    [
+                        "sips",
+                        "-z",
+                        str(size),
+                        str(size),
+                        str(master_png),
+                        "--out",
+                        str(out_file),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+
+            # 3. Convert iconset to icns using iconutil (pack directly if iconutil is unavailable)
+            output_icns_path.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                ["iconutil", "-c", "icns", str(iconset_dir), "-o", str(output_icns_path)],
+                check=False,
                 capture_output=True,
             )
+            if res.returncode != 0 or not output_icns_path.exists():
+                import struct
 
-        # 3. Convert iconset to icns using iconutil
-        output_icns_path.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["iconutil", "-c", "icns", str(iconset_dir), "-o", str(output_icns_path)],
-            check=True,
-            capture_output=True,
-        )
-        print(f"[+] Generated bold application icon at {output_icns_path}")
+                print("[*] iconutil unavailable in this environment; packing ICNS directly.")
+                icns_chunks = [
+                    (b"icp4", "icon_16x16.png"),
+                    (b"icp5", "icon_32x32.png"),
+                    (b"icp6", "icon_32x32@2x.png"),
+                    (b"ic07", "icon_128x128.png"),
+                    (b"ic08", "icon_256x256.png"),
+                    (b"ic09", "icon_512x512.png"),
+                    (b"ic10", "icon_512x512@2x.png"),
+                    (b"ic11", "icon_16x16@2x.png"),
+                    (b"ic12", "icon_32x32@2x.png"),
+                    (b"ic13", "icon_128x128@2x.png"),
+                    (b"ic14", "icon_256x256@2x.png"),
+                ]
+                body = bytearray()
+                for tag, fname in icns_chunks:
+                    fpath = iconset_dir / fname
+                    if fpath.exists():
+                        data = fpath.read_bytes()
+                        body += tag + struct.pack(">I", len(data) + 8) + data
+                output_icns_path.write_bytes(
+                    b"icns" + struct.pack(">I", len(body) + 8) + bytes(body)
+                )
+            print(f"[+] Generated bold application icon at {output_icns_path}")
 
-        # 4. Export clean 256x256 transparent-background squircle icon for GitHub assets
-        assets_dir = logo_path.parent / "assets"
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        asset_png = assets_dir / "app-icon.png"
-        icon_256 = iconset_dir / "icon_256x256.png"
-        if icon_256.exists():
-            shutil.copy2(icon_256, asset_png)
-            print(f"[+] Exported 256x256 squircle icon to {asset_png}")
+            # 4. Export clean 256x256 transparent-background squircle icon for GitHub assets
+            assets_dir = logo_path.parent / "assets"
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            asset_png = assets_dir / "app-icon.png"
+            icon_256 = iconset_dir / "icon_256x256.png"
+            if icon_256.exists():
+                shutil.copy2(icon_256, asset_png)
+                print(f"[+] Exported 256x256 squircle icon to {asset_png}")
 
-        return True
+            return True
     except Exception as exc:
         print(f"[!] Warning generating .icns: {exc}")
         return False
-    finally:
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def install_app_bundle(repo_dir: Path, target_path: Path = APP_PATH) -> Path:
@@ -254,8 +208,8 @@ def install_app_bundle(repo_dir: Path, target_path: Path = APP_PATH) -> Path:
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,
         "CFBundleIdentifier": BUNDLE_ID,
-        "CFBundleVersion": "1.2.1",
-        "CFBundleShortVersionString": "1.2.1",
+        "CFBundleVersion": APP_VERSION,
+        "CFBundleShortVersionString": APP_VERSION,
         "CFBundleIconFile": "Spokn",
         "CFBundlePackageType": "APPL",
         "CFBundleExecutable": APP_NAME,
@@ -331,13 +285,84 @@ def remove_autostart() -> None:
         print(f"[*] No existing LaunchAgent found at {LAUNCH_AGENT_PLIST}")
 
 
+def build_standalone_app(repo_dir: Path, target_path: Path = APP_PATH, install: bool = True) -> Path:
+    """Build a self-contained standalone macOS Spokn.app bundle using PyInstaller."""
+    venv_pyinstaller = repo_dir / ".venv" / "bin" / "pyinstaller"
+    spec_file = repo_dir / "Spokn.spec"
+
+    if not venv_pyinstaller.exists():
+        print(f"[!] PyInstaller not found at {venv_pyinstaller}")
+        print("    Install it with: .venv/bin/pip install pyinstaller")
+        sys.exit(1)
+
+    if not spec_file.exists():
+        print(f"[!] Build spec not found at {spec_file}")
+        sys.exit(1)
+
+    # 1. Generate assets/Spokn.icns so BUNDLE embeds the squircle icon
+    icns_path = repo_dir / "assets" / "Spokn.icns"
+    generate_icns(repo_dir / "logo.png", icns_path)
+
+    # 2. Run PyInstaller
+    print("[*] Building standalone Spokn.app with PyInstaller...")
+    subprocess.run(
+        [str(venv_pyinstaller), "--noconfirm", "--clean", str(spec_file)],
+        cwd=str(repo_dir),
+        check=True,
+    )
+
+    built_app = repo_dir / "dist" / f"{APP_NAME}.app"
+    if not built_app.exists():
+        print(f"[!] Build succeeded but {built_app} was not found.")
+        sys.exit(1)
+
+    # 3. Ad-hoc sign the built bundle so macOS permissions & Spotlight bind cleanly
+    print(f"[*] Ad-hoc signing {built_app}...")
+    subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(built_app)],
+        check=True,
+    )
+
+    if not install:
+        print(f"[+] Standalone app built at {built_app}")
+        return built_app
+
+    # 4. Install into /Applications/Spokn.app
+    print(f"[*] Installing standalone app to {target_path}...")
+    if target_path.exists():
+        if target_path.is_dir():
+            shutil.rmtree(target_path)
+        else:
+            target_path.unlink()
+
+    shutil.copytree(built_app, target_path, symlinks=True)
+    subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(target_path)],
+        check=True,
+    )
+    subprocess.run(["touch", str(target_path)], check=False)
+
+    print(f"[+] Successfully installed standalone {APP_NAME}.app to {target_path}")
+    return target_path
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Install Spokn as a native macOS background application.")
+    parser = argparse.ArgumentParser(description="Build and install Spokn as a standalone macOS application.")
     parser.add_argument(
         "--target",
         type=Path,
         default=APP_PATH,
         help="Target installation path for the application bundle (default: /Applications/Spokn.app).",
+    )
+    parser.add_argument(
+        "--dev",
+        action="store_true",
+        help="Install a lightweight launcher wrapper pointing to this repo instead of a standalone PyInstaller app.",
+    )
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Build dist/Spokn.app without copying it to /Applications.",
     )
     parser.add_argument(
         "--autostart",
@@ -358,8 +383,10 @@ def main() -> None:
         remove_autostart()
         return
 
-    # Install the app bundle
-    target_app = install_app_bundle(repo_dir, args.target)
+    if args.dev:
+        target_app = install_app_bundle(repo_dir, args.target)
+    else:
+        target_app = build_standalone_app(repo_dir, args.target, install=not args.build_only)
 
     if args.autostart:
         enable_autostart(target_app)
@@ -368,6 +395,7 @@ def main() -> None:
     print("Spokn Installation Complete!")
     print("=" * 65)
     print(f"App Location:      {target_app}")
+    print(f"User Data Dir:     ~/Library/Application Support/{APP_NAME}")
     print(f"Log Output:        tail -f {LOG_PATH}")
     print("\nNext Steps:")
     print("1. Launch Spokn:")

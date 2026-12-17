@@ -2,9 +2,9 @@
 Spokn - Custom Popover Menu & Clipboard History Window (PySide6)
 
 Provides:
-- PillPopoverMenu: Non-activating light-mode card anchored above the Dictation Pill
+- PillPopoverMenu: Non-activating dark obsidian card anchored above the Dictation Pill
   for quick access to Clipboard, Start/Stop Dictation, Ollama toggle, Restart, and Quit.
-- ClipboardWindow: 520 x 620 px non-activating light-mode window anchored above the
+- ClipboardWindow: 520 x 620 px non-activating dark obsidian window anchored above the
   Dictation Pill displaying the 8-hour ephemeral dictation history with one-click Copy.
 """
 
@@ -55,6 +55,13 @@ from PySide6.QtWidgets import (
 )
 
 import config
+from macos_utils import (
+    configure_nonactivating_panel,
+    draw_history_icon,
+    format_postprocess_label,
+    order_panel_front,
+)
+from postprocess import next_mode, normalize_mode
 
 
 # -----------------------------------------------------------------------------
@@ -66,54 +73,8 @@ def _default_copy_to_clipboard(text: str) -> None:
     subprocess.run(["pbcopy"], input=text, text=True, check=True)
 
 
-def _get_ns_window(widget: QWidget) -> Any | None:
-    """Resolve the underlying Cocoa NSWindow for a Qt widget when running on macOS."""
-    if QApplication.platformName() != "cocoa":
-        return None
-    try:
-        import objc  # type: ignore[import-not-found]
-
-        objc_object = getattr(objc, "objc_object", None)
-        ns_view = objc_object(c_void_p=widget.winId()) if objc_object is not None else None
-        return ns_view.window() if ns_view is not None else None
-    except Exception:
-        return None
-
-
-def _configure_nonactivating_panel(widget: QWidget) -> None:
-    """Configure an NSWindow to join all Spaces and float without stealing focus."""
-    ns_window = _get_ns_window(widget)
-    if ns_window is None:
-        return
-    try:
-        import AppKit
-
-        ns_floating = getattr(AppKit, "NSFloatingWindowLevel", 3)
-        non_activating = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
-        can_join_all_spaces = getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
-        full_screen_aux = getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
-
-        ns_window.setHidesOnDeactivate_(False)
-        ns_window.setLevel_(ns_floating)
-        ns_window.setStyleMask_(ns_window.styleMask() | non_activating)
-        ns_window.setCollectionBehavior_(can_join_all_spaces | full_screen_aux)
-    except Exception:
-        pass
-
-
-def _order_panel_front(widget: QWidget) -> None:
-    """Bring a non-activating panel to the front on the active Space without Space-jumping."""
-    ns_window = _get_ns_window(widget)
-    if ns_window is None:
-        return
-    try:
-        ns_window.orderFrontRegardless()
-    except Exception:
-        pass
-
-
 def _paint_card_surface(painter: QPainter, card_rect: QRectF, radius: float = 16.0) -> None:
-    """Paint a soft drop shadow, white card surface, and subtle 1 px border."""
+    """Paint a soft drop shadow, dark obsidian card surface, and subtle 1 px border."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
@@ -122,21 +83,21 @@ def _paint_card_surface(painter: QPainter, card_rect: QRectF, radius: float = 16
     dy = 4.0
     for i in range(steps, 0, -1):
         progress = i / steps
-        alpha = int(255 * 0.12 * (1.0 - progress) ** 2 / steps * 2.6)
+        alpha = int(255 * 0.28 * (1.0 - progress) ** 2 / steps * 2.4)
         if alpha <= 0:
             continue
         spread = float(i) * 1.15
-        painter.setBrush(QColor(15, 23, 42, alpha))
+        painter.setBrush(QColor(0, 0, 0, alpha))
         shadow_rect = card_rect.adjusted(-spread, -spread + dy, spread, spread + dy)
         painter.drawRoundedRect(shadow_rect, radius + spread, radius + spread)
 
-    painter.setBrush(QBrush(QColor("#FFFFFF")))
-    painter.setPen(QPen(QColor(0, 0, 0, 20), 1.0))
+    painter.setBrush(QBrush(QColor("#0E0E10")))
+    painter.setPen(QPen(QColor(255, 255, 255, 31), 1.0))
     painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
     painter.restore()
 
 
-def _make_icon(kind: str, color: str = "#4B5563", size: int = 16) -> QIcon:
+def _make_icon(kind: str, color: str = "#D1D5DB", size: int = 16) -> QIcon:
     """Render crisp HiDPI vector icons for history, mic, copy, lock, and close."""
     scale = 2
     px_size = size * scale
@@ -152,16 +113,7 @@ def _make_icon(kind: str, color: str = "#4B5563", size: int = 16) -> QIcon:
 
     c = size / 2.0
     if kind == "history":
-        r = size * 0.36
-        painter.drawArc(QRectF(c - r, c - r, r * 2, r * 2), 145 * 16, -290 * 16)
-        tip = QPointF(c - r * 0.78, c - r * 0.54)
-        arrow = QPainterPath()
-        arrow.moveTo(tip.x() + 0.2, tip.y() - 3.0)
-        arrow.lineTo(tip.x(), tip.y())
-        arrow.lineTo(tip.x() + 3.0, tip.y() + 0.1)
-        painter.drawPath(arrow)
-        painter.drawLine(QPointF(c, c - r * 0.45), QPointF(c, c))
-        painter.drawLine(QPointF(c, c), QPointF(c + r * 0.38, c + r * 0.24))
+        draw_history_icon(painter, QPointF(c, c), color, radius=size * 0.36, pen_width=1.5)
     elif kind == "mic":
         painter.drawRoundedRect(QRectF(c - 2.3, 2.2, 4.6, 7.2), 2.3, 2.3)
         painter.drawArc(QRectF(c - 4.5, 4.5, 9.0, 6.8), 180 * 16, 180 * 16)
@@ -186,6 +138,12 @@ def _make_icon(kind: str, color: str = "#4B5563", size: int = 16) -> QIcon:
         r = 3.8
         painter.drawLine(QPointF(c - r, c - r), QPointF(c + r, c + r))
         painter.drawLine(QPointF(c - r, c + r), QPointF(c + r, c - r))
+    elif kind == "check":
+        path = QPainterPath()
+        path.moveTo(3.2, 8.2)
+        path.lineTo(6.4, 11.4)
+        path.lineTo(12.8, 4.8)
+        painter.drawPath(path)
 
     painter.end()
     return QIcon(pixmap)
@@ -195,7 +153,7 @@ def _make_divider() -> QFrame:
     """Create a crisp 1 px horizontal divider."""
     line = QFrame()
     line.setFixedHeight(1)
-    line.setStyleSheet("background-color: #ECECEF; border: none;")
+    line.setStyleSheet("background-color: rgba(255, 255, 255, 0.09); border: none;")
     return line
 
 
@@ -252,7 +210,6 @@ class _FloatingCardBase(QWidget):
         self._global_click_monitor: object | None = None
         self._is_hiding = False
         self._dismiss_emitted = False
-        self._last_hidden_at: float = 0.0
 
         self._show_group = QParallelAnimationGroup(self)
         self._show_opacity_anim = QPropertyAnimation(self, b"windowOpacity")
@@ -306,8 +263,6 @@ class _FloatingCardBase(QWidget):
         if self.is_effectively_visible():
             self.hide_animated()
             return
-        if time.monotonic() - self._last_hidden_at < 0.18:
-            return
         self.show_above_point(anchor_global)
 
     def show_above_point(self, anchor_global: QPoint) -> None:
@@ -322,8 +277,8 @@ class _FloatingCardBase(QWidget):
         self.setWindowOpacity(0.0)
         self.move(start)
         self.show()
-        _configure_nonactivating_panel(self)
-        _order_panel_front(self)
+        configure_nonactivating_panel(self)
+        order_panel_front(self)
 
         self._show_opacity_anim.setStartValue(0.0)
         self._show_opacity_anim.setEndValue(1.0)
@@ -338,7 +293,6 @@ class _FloatingCardBase(QWidget):
         self._stop_animations()
         self._is_hiding = False
         self._dismiss_emitted = True
-        self._last_hidden_at = time.monotonic()
         super().hide()
         self.setWindowOpacity(1.0)
 
@@ -348,7 +302,6 @@ class _FloatingCardBase(QWidget):
             return
 
         self._is_hiding = True
-        self._last_hidden_at = time.monotonic()
         self._stop_animations()
         self._emit_dismissed_once()
 
@@ -365,11 +318,10 @@ class _FloatingCardBase(QWidget):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
-        _configure_nonactivating_panel(self)
+        configure_nonactivating_panel(self)
         self._install_global_click_monitor()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
-        self._last_hidden_at = time.monotonic()
         self._is_hiding = False
         self._remove_global_click_monitor()
         self._emit_dismissed_once()
@@ -412,8 +364,8 @@ class _FloatingCardBase(QWidget):
             self._global_click_monitor = (
                 ns_event_cls.addGlobalMonitorForEventsMatchingMask_handler_(mask, _on_global_mouse)
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning installing click monitor: {exc}", flush=True)
 
     def _remove_global_click_monitor(self) -> None:
         """Remove AppKit global mouse monitor when hidden."""
@@ -425,8 +377,8 @@ class _FloatingCardBase(QWidget):
             ns_event_cls = getattr(AppKit, "NSEvent", None)
             if ns_event_cls is not None:
                 ns_event_cls.removeMonitor_(self._global_click_monitor)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[{config.APP_NAME}] Warning removing click monitor: {exc}", flush=True)
         self._global_click_monitor = None
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
@@ -452,7 +404,7 @@ class _PopoverRow(QPushButton):
         text: str,
         icon: QIcon | None = None,
         hint: str = "",
-        text_color: str = "#111827",
+        text_color: str = "#F5F5F7",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -469,10 +421,10 @@ class _PopoverRow(QPushButton):
                 text-align: left;
             }
             QPushButton:hover {
-                background-color: #F3F2F7;
+                background-color: rgba(255, 255, 255, 0.07);
             }
             QPushButton:pressed {
-                background-color: #EAE8F0;
+                background-color: rgba(255, 255, 255, 0.12);
             }
             """
         )
@@ -498,7 +450,7 @@ class _PopoverRow(QPushButton):
         if hint:
             hint_lbl = QLabel(hint, self)
             hint_lbl.setStyleSheet(
-                "color: #6B7280; font-size: 12px; font-weight: 500; background: transparent;"
+                "color: rgba(255, 255, 255, 0.45); font-size: 12px; font-weight: 500; background: transparent;"
             )
             hint_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             layout.addWidget(hint_lbl)
@@ -519,7 +471,7 @@ class PillPopoverMenu(_FloatingCardBase):
 
     open_clipboard_requested = Signal()
     toggle_dictation_requested = Signal()
-    ollama_toggled = Signal(bool)
+    postprocess_mode_changed = Signal(str)
     restart_requested = Signal()
     quit_requested = Signal()
 
@@ -535,7 +487,7 @@ class PillPopoverMenu(_FloatingCardBase):
         super().__init__(ignore_rects_provider=ignore_rects_provider, parent=parent)
         self.setFixedWidth(self.CARD_WIDTH + self.SHADOW_PADDING * 2)
 
-        self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
+        self._postprocess_mode = normalize_mode(None)
 
         self._build_ui()
 
@@ -555,9 +507,9 @@ class PillPopoverMenu(_FloatingCardBase):
         header_row = QHBoxLayout()
         header_row.setContentsMargins(4, 2, 4, 4)
         title_lbl = QLabel(config.APP_NAME, card)
-        title_lbl.setStyleSheet("color: #111827; font-size: 14px; font-weight: 700;")
+        title_lbl.setStyleSheet("color: #FFFFFF; font-size: 14px; font-weight: 700;")
         self._status_lbl = QLabel(f"v{config.APP_VERSION} • Ready", card)
-        self._status_lbl.setStyleSheet("color: #6B7280; font-size: 12px; font-weight: 500;")
+        self._status_lbl.setStyleSheet("color: #8E8E93; font-size: 12px; font-weight: 500;")
         header_row.addWidget(title_lbl)
         header_row.addStretch(1)
         header_row.addWidget(self._status_lbl)
@@ -568,7 +520,7 @@ class PillPopoverMenu(_FloatingCardBase):
         # 2. Primary Action Rows
         self._clipboard_row = _PopoverRow(
             "Open clipboard",
-            icon=_make_icon("history", "#4B5563", 16),
+            icon=_make_icon("history", "#D1D5DB", 16),
             hint="↵",
             parent=card,
         )
@@ -577,7 +529,7 @@ class PillPopoverMenu(_FloatingCardBase):
 
         self._dictation_row = _PopoverRow(
             "Start dictation",
-            icon=_make_icon("mic", "#4B5563", 16),
+            icon=_make_icon("mic", "#D1D5DB", 16),
             hint="⌘⌘",
             parent=card,
         )
@@ -586,32 +538,33 @@ class PillPopoverMenu(_FloatingCardBase):
 
         card_layout.addWidget(_make_divider())
 
-        # 3. Info & Ollama Cleanup Toggle Block
-        self._ollama_row = _PopoverRow(
-            self._format_ollama_label(self._ollama_enabled),
+        # 3. Info & Post-Processing Mode Selector Block
+        self._mode_row = _PopoverRow(
+            format_postprocess_label(self._postprocess_mode),
             icon=None,
-            text_color="#374151",
+            hint="↻",
+            text_color="#D1D5DB",
             parent=card,
         )
-        self._ollama_row.setFixedHeight(30)
-        self._ollama_row.clicked.connect(self._on_ollama_clicked)
-        card_layout.addWidget(self._ollama_row)
+        self._mode_row.setFixedHeight(30)
+        self._mode_row.clicked.connect(self._on_mode_clicked)
+        card_layout.addWidget(self._mode_row)
 
         ttl_hours = getattr(config, "HISTORY_TTL_HOURS", 8)
         ttl_lbl = QLabel(f"History kept for {ttl_hours} hours on this Mac", card)
         ttl_lbl.setContentsMargins(12, 0, 10, 4)
-        ttl_lbl.setStyleSheet("color: #6B7280; font-size: 12px;")
+        ttl_lbl.setStyleSheet("color: #8E8E93; font-size: 12px;")
         card_layout.addWidget(ttl_lbl)
 
         card_layout.addWidget(_make_divider())
 
         # 4. Footer Rows (Restart & Quit)
-        self._restart_row = _PopoverRow("Restart Spokn", text_color="#374151", parent=card)
+        self._restart_row = _PopoverRow("Restart Spokn", text_color="#D1D5DB", parent=card)
         self._restart_row.setFixedHeight(30)
         self._restart_row.clicked.connect(self._on_restart)
         card_layout.addWidget(self._restart_row)
 
-        self._quit_row = _PopoverRow("Quit Spokn", text_color="#DC2626", parent=card)
+        self._quit_row = _PopoverRow("Quit Spokn", text_color="#F0605D", parent=card)
         self._quit_row.setFixedHeight(30)
         self._quit_row.clicked.connect(self._on_quit)
         card_layout.addWidget(self._quit_row)
@@ -619,17 +572,12 @@ class PillPopoverMenu(_FloatingCardBase):
         outer.addWidget(card)
         self.adjustSize()
 
-    @staticmethod
-    def _format_ollama_label(enabled: bool) -> str:
-        state = "on" if enabled else "off"
-        return f"English • Ollama cleanup {state}"
-
-    def update_status(self, status: str, is_recording: bool, ollama_enabled: bool) -> None:
-        """Synchronize live status, dictation button text, and Ollama state."""
-        self._ollama_enabled = ollama_enabled
+    def update_status(self, status: str, is_recording: bool, postprocess_mode: str) -> None:
+        """Synchronize live status, dictation button text, and post-processing mode."""
+        self._postprocess_mode = normalize_mode(postprocess_mode)
         self._status_lbl.setText(f"v{config.APP_VERSION} • {status}")
         self._dictation_row.set_title("Stop dictation" if is_recording else "Start dictation")
-        self._ollama_row.set_title(self._format_ollama_label(ollama_enabled))
+        self._mode_row.set_title(format_postprocess_label(self._postprocess_mode))
 
     # -------------------------------------------------------------------------
     # Event & Click Handlers
@@ -643,10 +591,10 @@ class PillPopoverMenu(_FloatingCardBase):
         self.toggle_dictation_requested.emit()
         self.hide_animated()
 
-    def _on_ollama_clicked(self) -> None:
-        self._ollama_enabled = not self._ollama_enabled
-        self._ollama_row.set_title(self._format_ollama_label(self._ollama_enabled))
-        self.ollama_toggled.emit(self._ollama_enabled)
+    def _on_mode_clicked(self) -> None:
+        self._postprocess_mode = next_mode(self._postprocess_mode)
+        self._mode_row.set_title(format_postprocess_label(self._postprocess_mode))
+        self.postprocess_mode_changed.emit(self._postprocess_mode)
 
     def _on_restart(self) -> None:
         self.hide()
@@ -675,8 +623,8 @@ class _DictationCard(QFrame):
         self._full_text = str(entry.get("text", ""))
         self._copy_callback = copy_callback
 
-        bg_color = "#FDF4EF" if is_newest else "#FFFFFF"
-        border_color = "#F2DFD5" if is_newest else "#E5E7EB"
+        bg_color = "#18181B" if is_newest else "#121214"
+        border_color = "rgba(255, 255, 255, 0.16)" if is_newest else "rgba(255, 255, 255, 0.08)"
         self.setObjectName("DictationCard")
         self.setStyleSheet(
             f"""
@@ -696,11 +644,11 @@ class _DictationCard(QFrame):
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         time_lbl = QLabel(_format_entry_time(float(entry.get("timestamp", time.time()))), self)
-        time_lbl.setStyleSheet("color: #6B7280; font-size: 12px; font-weight: 500; border: none;")
+        time_lbl.setStyleSheet("color: #8E8E93; font-size: 12px; font-weight: 500; border: none;")
 
         dur_sec = float(entry.get("duration", 0.0))
         meta_lbl = QLabel(_format_duration_words(dur_sec, self._full_text), self)
-        meta_lbl.setStyleSheet("color: #6B7280; font-size: 12px; font-weight: 500; border: none;")
+        meta_lbl.setStyleSheet("color: #8E8E93; font-size: 12px; font-weight: 500; border: none;")
 
         header.addWidget(time_lbl)
         header.addStretch(1)
@@ -716,13 +664,13 @@ class _DictationCard(QFrame):
         text_lbl.setWordWrap(True)
         text_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         text_lbl.setStyleSheet(
-            "color: #111827; font-size: 13.5px; line-height: 1.42; border: none;"
+            "color: #F5F5F7; font-size: 13.5px; line-height: 1.42; border: none;"
         )
         text_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         body.addWidget(text_lbl, 1)
 
         self._copy_btn = QPushButton("Copy", self)
-        self._copy_btn.setIcon(_make_icon("copy", "#374151", 14))
+        self._copy_btn.setIcon(_make_icon("copy", "#D1D5DB", 14))
         self._copy_btn.setIconSize(QSize(14, 14))
         self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._copy_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -731,20 +679,20 @@ class _DictationCard(QFrame):
         self._copy_btn.setStyleSheet(
             """
             QPushButton {
-                background-color: #FFFFFF;
-                color: #111827;
-                border: 1px solid #E5E7EB;
+                background-color: #1C1C1F;
+                color: #F5F5F7;
+                border: 1px solid rgba(255, 255, 255, 0.12);
                 border-radius: 8px;
                 padding: 0 11px;
                 font-size: 12.5px;
                 font-weight: 500;
             }
             QPushButton:hover {
-                background-color: #F9FAFB;
-                border-color: #D1D5DB;
+                background-color: #27272A;
+                border-color: rgba(255, 255, 255, 0.22);
             }
             QPushButton:pressed {
-                background-color: #F3F4F6;
+                background-color: #303036;
             }
             """
         )
@@ -765,12 +713,12 @@ class _DictationCard(QFrame):
             print(f"[{config.APP_NAME}] Copy failed: {exc}", flush=True)
             return
 
-        self._copy_btn.setIcon(QIcon())
-        self._copy_btn.setText("Copied ✓")
+        self._copy_btn.setIcon(_make_icon("check", "#FFFFFF", 14))
+        self._copy_btn.setText("Copied")
         self._reset_timer.start()
 
     def _reset_copy_button(self) -> None:
-        self._copy_btn.setIcon(_make_icon("copy", "#374151", 14))
+        self._copy_btn.setIcon(_make_icon("copy", "#D1D5DB", 14))
         self._copy_btn.setText("Copy")
 
 
@@ -782,7 +730,7 @@ class ClipboardWindow(_FloatingCardBase):
     """Non-activating 520 x 620 px Clipboard History window anchored above the pill."""
 
     toggle_dictation_requested = Signal()
-    ollama_toggled = Signal(bool)
+    postprocess_mode_changed = Signal(str)
 
     SHADOW_PADDING = 16
     GAP_ABOVE_PILL = 12
@@ -797,7 +745,7 @@ class ClipboardWindow(_FloatingCardBase):
     ) -> None:
         super().__init__(ignore_rects_provider=ignore_rects_provider, parent=parent)
         self._copy_callback = copy_callback or _default_copy_to_clipboard
-        self._ollama_enabled = bool(getattr(config, "USE_OLLAMA_CLEANUP", False))
+        self._postprocess_mode = normalize_mode(None)
         self._drag_offset: QPoint | None = None
 
         self.setFixedSize(
@@ -828,7 +776,7 @@ class ClipboardWindow(_FloatingCardBase):
 
         icon_lbl = QLabel(self._top_bar)
         icon_lbl.setFixedSize(28, 28)
-        icon_path = Path(__file__).parent / "assets" / "app-icon.png"
+        icon_path = config.get_resource_path("assets", "app-icon.png")
         if icon_path.exists():
             pm = QPixmap(str(icon_path)).scaled(
                 28,
@@ -841,8 +789,8 @@ class ClipboardWindow(_FloatingCardBase):
             icon_lbl.setText("S")
             icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             icon_lbl.setStyleSheet(
-                "background-color: #0A0A0A; color: #FFFFFF; border-radius: 7px; "
-                "font-size: 14px; font-weight: 700;"
+                "background-color: #18181B; border: 1px solid rgba(255, 255, 255, 0.12); "
+                "color: #FFFFFF; border-radius: 7px; font-size: 14px; font-weight: 700;"
             )
         top_layout.addWidget(icon_lbl)
 
@@ -850,9 +798,9 @@ class ClipboardWindow(_FloatingCardBase):
         brand_col.setContentsMargins(0, 0, 0, 0)
         brand_col.setSpacing(1)
         brand_title = QLabel(config.APP_NAME, self._top_bar)
-        brand_title.setStyleSheet("color: #111827; font-size: 14px; font-weight: 700;")
-        brand_sub = QLabel("Your voice, a little more useful.", self._top_bar)
-        brand_sub.setStyleSheet("color: #6B7280; font-size: 11.5px;")
+        brand_title.setStyleSheet("color: #FFFFFF; font-size: 14px; font-weight: 700;")
+        brand_sub = QLabel(f"v{config.APP_VERSION} · Offline", self._top_bar)
+        brand_sub.setStyleSheet("color: #8E8E93; font-size: 11.5px;")
         brand_col.addWidget(brand_title)
         brand_col.addWidget(brand_sub)
         top_layout.addLayout(brand_col)
@@ -863,8 +811,8 @@ class ClipboardWindow(_FloatingCardBase):
         status_pill.setStyleSheet(
             """
             QFrame {
-                background-color: #F3F4F6;
-                border: 1px solid #E5E7EB;
+                background-color: #18181B;
+                border: 1px solid rgba(255, 255, 255, 0.10);
                 border-radius: 13px;
             }
             """
@@ -880,7 +828,7 @@ class ClipboardWindow(_FloatingCardBase):
         )
         self._status_text = QLabel("Ready", status_pill)
         self._status_text.setStyleSheet(
-            "color: #374151; font-size: 12px; font-weight: 500; border: none;"
+            "color: #E5E7EB; font-size: 12px; font-weight: 500; border: none;"
         )
         pill_layout.addWidget(self._status_dot)
         pill_layout.addWidget(self._status_text)
@@ -889,19 +837,19 @@ class ClipboardWindow(_FloatingCardBase):
         # Circular Close Button
         close_btn = QPushButton(self._top_bar)
         close_btn.setFixedSize(28, 28)
-        close_btn.setIcon(_make_icon("close", "#4B5563", 14))
+        close_btn.setIcon(_make_icon("close", "#D1D5DB", 14))
         close_btn.setIconSize(QSize(14, 14))
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close_btn.setStyleSheet(
             """
             QPushButton {
-                background-color: #F3F4F6;
+                background-color: #1C1C1F;
                 border: none;
                 border-radius: 14px;
             }
             QPushButton:hover {
-                background-color: #E5E7EB;
+                background-color: #27272A;
             }
             """
         )
@@ -919,9 +867,9 @@ class ClipboardWindow(_FloatingCardBase):
         heading_col = QVBoxLayout()
         heading_col.setSpacing(3)
         heading_lbl = QLabel("Clipboard", card)
-        heading_lbl.setStyleSheet("color: #111827; font-size: 22px; font-weight: 700;")
-        sub_lbl = QLabel("A home for everything you say.", card)
-        sub_lbl.setStyleSheet("color: #6B7280; font-size: 13px;")
+        heading_lbl.setStyleSheet("color: #FFFFFF; font-size: 22px; font-weight: 700;")
+        sub_lbl = QLabel("Recent dictations stored locally on this Mac.", card)
+        sub_lbl.setStyleSheet("color: #8E8E93; font-size: 13px;")
         heading_col.addWidget(heading_lbl)
         heading_col.addWidget(sub_lbl)
         body_wrap.addLayout(heading_col)
@@ -930,10 +878,10 @@ class ClipboardWindow(_FloatingCardBase):
         subhead_row.setContentsMargins(0, 4, 0, 0)
         today_lbl = QLabel("TODAY", card)
         today_lbl.setStyleSheet(
-            "color: #6B7280; font-size: 11px; font-weight: 600; letter-spacing: 0.8px;"
+            "color: #8E8E93; font-size: 11px; font-weight: 600; letter-spacing: 0.8px;"
         )
         self._count_lbl = QLabel("0 dictations", card)
-        self._count_lbl.setStyleSheet("color: #6B7280; font-size: 12.5px; font-weight: 500;")
+        self._count_lbl.setStyleSheet("color: #8E8E93; font-size: 12.5px; font-weight: 500;")
         subhead_row.addWidget(today_lbl)
         subhead_row.addStretch(1)
         subhead_row.addWidget(self._count_lbl)
@@ -953,7 +901,7 @@ class ClipboardWindow(_FloatingCardBase):
                 margin: 2px 0;
             }
             QScrollBar::handle:vertical {
-                background: rgba(0, 0, 0, 0.16);
+                background: rgba(255, 255, 255, 0.18);
                 border-radius: 3px;
                 min-height: 28px;
             }
@@ -985,16 +933,16 @@ class ClipboardWindow(_FloatingCardBase):
         privacy_row = QHBoxLayout()
         privacy_row.setSpacing(6)
         lock_lbl = QLabel(card)
-        lock_lbl.setPixmap(_make_icon("lock", "#6B7280", 13).pixmap(QSize(13, 13)))
+        lock_lbl.setPixmap(_make_icon("lock", "#8E8E93", 13).pixmap(QSize(13, 13)))
         ttl_hours = getattr(config, "HISTORY_TTL_HOURS", 8)
         privacy_txt = QLabel(f"On this Mac only • Cleared after {ttl_hours} hours", card)
-        privacy_txt.setStyleSheet("color: #6B7280; font-size: 12px;")
+        privacy_txt.setStyleSheet("color: #8E8E93; font-size: 12px;")
         privacy_row.addWidget(lock_lbl)
         privacy_row.addWidget(privacy_txt)
         privacy_row.addStretch(1)
 
         hint_lbl = QLabel("Double-tap Right ⌘ to dictate", card)
-        hint_lbl.setStyleSheet("color: #6B7280; font-size: 12px;")
+        hint_lbl.setStyleSheet("color: #8E8E93; font-size: 12px;")
 
         footer_left.addLayout(privacy_row)
         footer_left.addWidget(hint_lbl)
@@ -1014,7 +962,7 @@ class ClipboardWindow(_FloatingCardBase):
         self._dictate_btn.setStyleSheet(
             """
             QPushButton {
-                background-color: #0A0A0A;
+                background-color: #F0605D;
                 color: #FFFFFF;
                 border: none;
                 border-radius: 18px;
@@ -1023,59 +971,54 @@ class ClipboardWindow(_FloatingCardBase):
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: #262626;
+                background-color: #E0524F;
             }
             QPushButton:pressed {
-                background-color: #171717;
+                background-color: #CC4542;
             }
             """
         )
         self._dictate_btn.clicked.connect(self.toggle_dictation_requested.emit)
 
-        self._ollama_btn = QPushButton(self._format_ollama_label(self._ollama_enabled), card)
-        self._ollama_btn.setFlat(True)
-        self._ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._ollama_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._ollama_btn.setStyleSheet(
+        self._mode_btn = QPushButton(format_postprocess_label(self._postprocess_mode), card)
+        self._mode_btn.setFlat(True)
+        self._mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._mode_btn.setStyleSheet(
             """
             QPushButton {
                 background: transparent;
                 border: none;
-                color: #6B7280;
+                color: #8E8E93;
                 font-size: 11.5px;
                 padding: 0;
                 text-align: right;
             }
             QPushButton:hover {
-                color: #111827;
+                color: #FFFFFF;
             }
             """
         )
-        self._ollama_btn.clicked.connect(self._on_footer_ollama_clicked)
+        self._mode_btn.clicked.connect(self._on_footer_mode_clicked)
 
         footer_right.addWidget(self._dictate_btn, 0, Qt.AlignmentFlag.AlignRight)
-        footer_right.addWidget(self._ollama_btn, 0, Qt.AlignmentFlag.AlignRight)
+        footer_right.addWidget(self._mode_btn, 0, Qt.AlignmentFlag.AlignRight)
         footer.addLayout(footer_right)
 
         root.addLayout(footer)
         outer.addWidget(card)
 
-    @staticmethod
-    def _format_ollama_label(enabled: bool) -> str:
-        state = "on" if enabled else "off"
-        return f"English • Ollama cleanup {state}"
+    def _on_footer_mode_clicked(self) -> None:
+        self._postprocess_mode = next_mode(self._postprocess_mode)
+        self._mode_btn.setText(format_postprocess_label(self._postprocess_mode))
+        self.postprocess_mode_changed.emit(self._postprocess_mode)
 
-    def _on_footer_ollama_clicked(self) -> None:
-        self._ollama_enabled = not self._ollama_enabled
-        self._ollama_btn.setText(self._format_ollama_label(self._ollama_enabled))
-        self.ollama_toggled.emit(self._ollama_enabled)
-
-    def update_status(self, status: str, is_recording: bool, ollama_enabled: bool) -> None:
-        """Update top-bar status badge, dictation button, and Ollama cleanup indicator."""
-        self._ollama_enabled = ollama_enabled
+    def update_status(self, status: str, is_recording: bool, postprocess_mode: str) -> None:
+        """Update top-bar status badge, dictation button, and post-processing mode indicator."""
+        self._postprocess_mode = normalize_mode(postprocess_mode)
         self._status_text.setText(status)
         self._dictate_btn.setText("  Stop dictation" if is_recording else "  Start dictation")
-        self._ollama_btn.setText(self._format_ollama_label(ollama_enabled))
+        self._mode_btn.setText(format_postprocess_label(self._postprocess_mode))
 
     def set_entries(self, entries: list[dict[str, Any]]) -> None:
         """Populate scrollable dictation cards from history entries."""
@@ -1094,7 +1037,7 @@ class ClipboardWindow(_FloatingCardBase):
             ttl_hours = getattr(config, "HISTORY_TTL_HOURS", 8)
             empty_lbl = QLabel(f"No dictations in the last {ttl_hours} hours.", self._cards_container)
             empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_lbl.setStyleSheet("color: #6B7280; font-size: 13.5px; padding: 48px 12px;")
+            empty_lbl.setStyleSheet("color: #8E8E93; font-size: 13.5px; padding: 48px 12px;")
             self._cards_layout.addWidget(empty_lbl)
             self._cards_layout.addStretch(1)
             return
@@ -1139,3 +1082,208 @@ class ClipboardWindow(_FloatingCardBase):
             self.hide_animated()
             return
         super().keyPressEvent(event)
+
+
+# -----------------------------------------------------------------------------
+# LiveTranscriptCard (Minimal Live Dictation Preview Above the Pill)
+# -----------------------------------------------------------------------------
+
+class LiveTranscriptCard(_FloatingCardBase):
+    """Minimal non-activating live transcript card anchored above the Dictation Pill.
+
+    Displays a pulsing status indicator ("Listening..." / "Formatting...") and live
+    cleaned transcript text while dictating. Contains no Copy or Close buttons and
+    never dismisses on outside clicks so the user can interact with target apps freely.
+    """
+
+    SHADOW_PADDING = 14
+    GAP_ABOVE_PILL = 10
+    CARD_WIDTH = 420
+    MIN_TEXT_HEIGHT = 44
+    MAX_TEXT_HEIGHT = 136
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(ignore_rects_provider=None, parent=parent)
+        self.setFixedWidth(self.CARD_WIDTH + self.SHADOW_PADDING * 2)
+        self._has_text = False
+        self._pulse_high = True
+
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(520)
+        self._pulse_timer.timeout.connect(self._toggle_pulse)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(
+            self.SHADOW_PADDING, self.SHADOW_PADDING, self.SHADOW_PADDING, self.SHADOW_PADDING
+        )
+        outer.setSpacing(0)
+
+        card = QWidget(self)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 11, 14, 13)
+        layout.setSpacing(8)
+
+        # Minimal header: pulsing dot + status text only (no Copy or Close buttons)
+        header = QHBoxLayout()
+        header.setContentsMargins(2, 0, 2, 0)
+        header.setSpacing(8)
+
+        self._dot = QFrame(card)
+        self._dot.setFixedSize(7, 7)
+        self._dot.setStyleSheet("background-color: #F0605D; border-radius: 3.5px; border: none;")
+
+        self._status_lbl = QLabel("Listening...", card)
+        self._status_lbl.setStyleSheet(
+            "color: #A1A1AA; font-size: 12.5px; font-weight: 500; background: transparent;"
+        )
+
+        header.addWidget(self._dot)
+        header.addWidget(self._status_lbl)
+        header.addStretch(1)
+        layout.addLayout(header)
+
+        # Inner dark rounded box holding auto-scrolling live transcript
+        text_box = QFrame(card)
+        text_box.setObjectName("LiveTextBox")
+        text_box.setStyleSheet(
+            """
+            QFrame#LiveTextBox {
+                background-color: #18181B;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 10px;
+            }
+            """
+        )
+        box_layout = QVBoxLayout(text_box)
+        box_layout.setContentsMargins(12, 9, 10, 9)
+        box_layout.setSpacing(0)
+
+        self._scroll = QScrollArea(text_box)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setFixedHeight(self.MIN_TEXT_HEIGHT)
+        self._scroll.setStyleSheet(
+            """
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 4px;
+                margin: 2px 0;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 0.18);
+                border-radius: 2px;
+                min-height: 20px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            """
+        )
+
+        self._text_lbl = QLabel("Speak now...", self._scroll)
+        self._text_lbl.setWordWrap(True)
+        self._text_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._text_lbl.setStyleSheet(
+            "color: #71717A; font-size: 13.5px; line-height: 1.42; background: transparent; border: none;"
+        )
+        self._scroll.setWidget(self._text_lbl)
+        box_layout.addWidget(self._scroll)
+
+        layout.addWidget(text_box)
+        outer.addWidget(card)
+        self.adjustSize()
+
+    def _toggle_pulse(self) -> None:
+        self._pulse_high = not self._pulse_high
+        color = "#F0605D" if self._pulse_high else "rgba(240, 96, 93, 0.42)"
+        self._dot.setStyleSheet(f"background-color: {color}; border-radius: 3.5px; border: none;")
+
+    def _install_global_click_monitor(self) -> None:
+        """No-op: live preview must stay open while user clicks in target apps."""
+        return
+
+    def changeEvent(self, event: QEvent) -> None:  # type: ignore[override]
+        """Do not auto-hide on WindowDeactivate while actively dictating."""
+        QWidget.changeEvent(self, event)
+
+    def _resize_to_scroll_height(
+        self, target_h: int, anchor_global: QPoint | None = None
+    ) -> None:
+        """Resize the scroll viewport and synchronously recalculate ancestor layouts."""
+        clamped_h = max(self.MIN_TEXT_HEIGHT, min(self.MAX_TEXT_HEIGHT, target_h))
+        self._scroll.setFixedHeight(clamped_h)
+        # Invalidate and activate layouts bottom-up so cached sizeHints update synchronously
+        # without waiting for a deferred Qt LayoutRequest event.
+        widget: QWidget | None = self._scroll.parentWidget()
+        while widget is not None:
+            lay = widget.layout()
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
+            widget.updateGeometry()
+            if widget is self:
+                break
+            widget = widget.parentWidget()
+
+        hint_h = self.sizeHint().height()
+        if hint_h > 0:
+            self.resize(self.width(), hint_h)
+        if anchor_global is not None and self.is_effectively_visible():
+            self.move(self._compute_anchored_origin(anchor_global))
+
+    def start_session(self, anchor_global: QPoint) -> None:
+        """Reset text, set status to Listening..., and pop up above the pill."""
+        self._has_text = False
+        self._status_lbl.setText("Listening...")
+        self._text_lbl.setText("Speak now...")
+        self._text_lbl.setStyleSheet(
+            "color: #71717A; font-size: 13.5px; line-height: 1.42; background: transparent; border: none;"
+        )
+        self._resize_to_scroll_height(self.MIN_TEXT_HEIGHT)
+        self._pulse_high = True
+        self._dot.setStyleSheet("background-color: #F0605D; border-radius: 3.5px; border: none;")
+        self._pulse_timer.start()
+        self.show_above_point(anchor_global)
+
+    def set_status(self, status_text: str) -> None:
+        """Update header status label (e.g. 'Listening...' or 'Formatting...')."""
+        self._status_lbl.setText(status_text)
+
+    def set_transcript(self, text: str, anchor_global: QPoint | None = None) -> None:
+        """Update live transcript text, grow height smoothly up to max, and scroll to bottom."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+
+        if not self._has_text:
+            self._has_text = True
+            self._text_lbl.setStyleSheet(
+                "color: #F5F5F7; font-size: 13.5px; line-height: 1.42; background: transparent; border: none;"
+            )
+
+        self._text_lbl.setText(cleaned)
+        vp_w = self._scroll.viewport().width()
+        viewport_w = vp_w if (self.isVisible() and vp_w > 120) else (self.CARD_WIDTH - 54)
+        if self._text_lbl.hasHeightForWidth():
+            content_h = self._text_lbl.heightForWidth(viewport_w) + 10
+        else:
+            self._text_lbl.adjustSize()
+            content_h = self._text_lbl.sizeHint().height() + 10
+
+        self._resize_to_scroll_height(content_h, anchor_global=anchor_global)
+
+        sb = self._scroll.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def hide_animated(self) -> None:
+        self._pulse_timer.stop()
+        super().hide_animated()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._pulse_timer.stop()
+        super().hideEvent(event)
