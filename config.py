@@ -11,7 +11,7 @@ import sys
 
 # Application identity (single source of truth for app, installer, and PyInstaller spec)
 APP_NAME = "Spokn"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 BUNDLE_ID = "com.spokn.app"
 
 
